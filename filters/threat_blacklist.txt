@@ -1,7 +1,7 @@
 ! ------------------------------------------------------------------------------
 ! Title: Sentinel Shield - Community Threat & DGA Blacklist
 ! Description: Validated threat intelligence and DGA domains compiled from Sentinel Core
-! Last Modified: 2026-11-25 06:07:12 UTC
+! Last Modified: 2026-12-02 22:13:38 UTC
 ! Number of rules: 510
 ! Syntax: AdGuard / uBlock Origin compatible
 ! License: GNU AGPL-3.0

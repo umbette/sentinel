@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import signal
 import sys
@@ -12,6 +13,9 @@ from src.dispatcher import Dispatcher
 from src.ingestion import IngestionWorker
 from src.device_resolver import DeviceResolver
 from src.dashboard import SentinelDashboard
+from src.audit import NetworkAuditEngine, SecurityAuditWorker
+from src.access_monitor import AccessLogAgent
+from src.device_shield import load_shield_states
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,6 +31,16 @@ async def main():
     settings = Settings.load()
 
     storage = StorageEngine(settings.storage.db_path)
+    saved_shields_raw = storage.get_checkpoint("shield_states_json")
+    if saved_shields_raw:
+        try:
+            load_shield_states(json.loads(saved_shields_raw))
+            logger.info("Restored persisted shield states from SQLite storage.")
+        except Exception as exc:
+            logger.warning(f"Failed restoring shield states: {exc}")
+    deduped = storage.deduplicate_devices()
+    if deduped:
+        logger.info(f"Deduplicated {deduped} stale DHCP device entries from inventory.")
     heuristics = HeuristicsEngine(
         entropy_threshold=settings.heuristics.entropy_threshold,
         rate_burst_threshold=settings.heuristics.rate_burst_threshold,
@@ -35,16 +49,27 @@ async def main():
     gemini = GeminiClassifier(
         api_key=settings.gemini.api_key,
         model=settings.gemini.model,
-        timeout_sec=settings.gemini.timeout_sec
+        timeout_sec=settings.gemini.timeout_sec,
+        thinking_budget=settings.gemini.thinking_budget,
+        max_calls_per_minute=settings.gemini.max_calls_per_minute,
+        max_calls_per_day=settings.gemini.max_calls_per_day,
+        circuit_breaker_sec=settings.gemini.circuit_breaker_sec,
     )
-    dispatcher = Dispatcher(settings, storage)
-    ingestion = IngestionWorker(settings, storage, heuristics, gemini, dispatcher)
-
     resolver = DeviceResolver(settings, storage=storage)
+    dispatcher = Dispatcher(settings, storage, device_resolver=resolver)
+    ingestion = IngestionWorker(settings, storage, heuristics, gemini, dispatcher)
+    audit_engine = NetworkAuditEngine(settings, storage, resolver, heuristics=heuristics)
+    audit_worker = SecurityAuditWorker(settings, storage, audit_engine, dispatcher) if settings.audit.enabled else None
+    access_agent = AccessLogAgent(settings, storage, dispatcher) if settings.access_monitor.enabled else None
+
     dashboard = SentinelDashboard(
         settings,
         storage,
         resolver,
+        audit_engine=audit_engine,
+        audit_worker=audit_worker,
+        access_agent=access_agent,
+        gemini=gemini,
     ) if settings.dashboard.enabled else None
     if dashboard:
         await dashboard.start()
@@ -63,6 +88,10 @@ async def main():
         asyncio.create_task(ingestion.run(), name="IngestionTask"),
         asyncio.create_task(dispatcher.listen_ha_websocket(), name="WebSocketTask"),
     ]
+    if audit_worker:
+        tasks.append(asyncio.create_task(audit_worker.run(), name="SecurityAuditTask"))
+    if access_agent:
+        tasks.append(asyncio.create_task(access_agent.run(), name="AccessLogAgentTask"))
 
     logger.info("Sentinel Core initialized and active.")
     await stop_event.wait()

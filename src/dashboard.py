@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hmac
+import json
 import logging
 from pathlib import Path
 import re
@@ -21,7 +22,8 @@ from src.device_shield import (
     get_all_shields,
     get_shield_status,
     set_shield_status,
-    is_shield_active
+    is_shield_active,
+    export_shield_states,
 )
 from src.crypto_shield import (
     activate_sterile_chamber,
@@ -648,6 +650,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Security Audit & Access Intrusion Agents Panel -->
+    <div class="panel" style="margin-bottom: 28px;">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 10px;">
+        <div>
+          <div class="panel-title">🛰️ Agenti Autonomi • Audit Sicurezza &amp; Log Accessi</div>
+          <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;" id="agentsSummaryText">Verifica periodica postura rete, porte, Layer-2 ARP e log intrusioni</div>
+        </div>
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <span class="panel-tag" id="agentsScoreBadge">Audit --/100</span>
+          <span class="panel-tag" id="agentsAccessBadge">Accessi 24h: 0</span>
+        </div>
+      </div>
+      <div id="agentsSourcesRow" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;"></div>
+      <div id="accessEventsList" style="display: flex; flex-direction: column; gap: 8px;">
+        <div style="font-size: 12px; color: var(--text-muted);">Caricamento stato agenti...</div>
+      </div>
+    </div>
+
     <footer>
       Sentinel Core v0.4.1 • Zero-Data Local-First Architecture • Nessuna telemetria cloud centrale
     </footer>
@@ -1188,6 +1208,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const threatsCount = rep.threats_audit ? rep.threats_audit.threats_found : 0;
       const devTotal = rep.devices_audit ? rep.devices_audit.total_devices : 0;
       const dnsHealthy = rep.dns_audit ? rep.dns_audit.dns_healthy : true;
+      const dnsLatency = rep.dns_audit && rep.dns_audit.latency_ms != null ? rep.dns_audit.latency_ms : 0.8;
+      const dnsSecBadge = rep.dns_audit && rep.dns_audit.dnssec_enabled ? ' • DNSSEC OK' : '';
+      const dnsRecBadge = rep.dns_audit && rep.dns_audit.recursive_upstream ? ' • Unbound' : '';
 
       resultEl.innerHTML = `
         <div style="display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.02); border: 1px solid var(--card-border); border-radius: 12px; padding: 18px; margin-bottom: 20px;">
@@ -1219,7 +1242,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div style="background: #07090e; border: 1px solid var(--card-border); border-radius: 10px; padding: 12px;">
             <div style="font-size: 11px; color: var(--text-muted);">🛡️ Resolver DNS & Leak Test</div>
             <div style="font-size: 16px; font-weight: 700; margin-top: 4px; color: ${dnsHealthy ? '#10b981' : '#f43f5e'};">${dnsHealthy ? 'Attivo & Integrale' : 'Degradato'}</div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Latenza media &lt; 1 ms • Zero leak</div>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">API ${escHtml(dnsLatency)} ms${escHtml(dnsRecBadge)}${escHtml(dnsSecBadge)}</div>
           </div>
         </div>
 
@@ -1399,10 +1422,74 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
+    async function fetchSecurityAgents() {
+      try {
+        const resp = await apiFetch('./api/security/agents');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const audit = data.audit_agent || {};
+        const latest = audit.latest_audit || {};
+        const access = data.access_monitor || {};
+        const sum24 = access.summary_24h || {};
+
+        const score = latest.health_score != null ? latest.health_score : '--';
+        document.getElementById('agentsScoreBadge').innerText = `Audit ${score}/100`;
+        document.getElementById('agentsAccessBadge').innerText = `Allarmi Accessi 24h: ${Number(sum24.total || 0)}`;
+
+        const hostMetrics = audit.host_metrics || {};
+        const l2Info = audit.l2_arp || {};
+        const parts = [];
+        if (latest.timestamp) parts.push(`Ultimo audit: ${latest.timestamp}`);
+        if (hostMetrics.load_1m != null) parts.push(`Load: ${hostMetrics.load_1m}`);
+        if (hostMetrics.mem_used_pct != null) parts.push(`RAM host: ${hostMetrics.mem_used_pct}%`);
+        if (l2Info.arp_devices != null) parts.push(`ARP L2: ${l2Info.arp_devices} nodi`);
+        const gem = data.gemini_usage || {};
+        if (gem.calls_today != null) parts.push(`Gemini: ${gem.calls_today}/${gem.max_calls_per_day} chiamate (~${Number(gem.tokens_today || 0).toLocaleString()} tok)`);
+        if (parts.length) {
+          document.getElementById('agentsSummaryText').innerText = parts.join(' • ');
+        }
+
+        const sources = access.sources || {};
+        const srcRow = document.getElementById('agentsSourcesRow');
+        srcRow.innerHTML = Object.entries(sources).map(([name, info]) => {
+          const ok = info && info.readable;
+          const color = ok ? '#10b981' : '#f59e0b';
+          const bg = ok ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)';
+          return `<span style="font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid ${color}55; background: ${bg}; color: ${color}; font-family: 'JetBrains Mono', monospace;">${ok ? '●' : '○'} ${escHtml(name)}</span>`;
+        }).join('');
+
+        const events = access.recent_events || [];
+        const evEl = document.getElementById('accessEventsList');
+        if (!events.length) {
+          evEl.innerHTML = `<div style="font-size: 12px; color: #10b981; padding: 8px 12px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.2); border-radius: 8px;">✅ Nessuna intrusione o tentativo sospetto nei log di accesso.</div>`;
+        } else {
+          evEl.innerHTML = events.slice(0, 8).map(ev => {
+            const sev = ev.severity || 'WARNING';
+            const sevColor = sev === 'CRITICAL' ? '#f43f5e' : (sev === 'WARNING' ? '#f59e0b' : '#3b82f6');
+            return `
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 12px; background: rgba(255,255,255,0.02); border: 1px solid var(--card-border); border-left: 3px solid ${sevColor}; border-radius: 8px;">
+                <div style="min-width: 0;">
+                  <div style="font-size: 12px; font-weight: 700; color: #f1f5f9;">${escHtml(ev.event_type)} • <span style="font-family: 'JetBrains Mono', monospace; color: ${sevColor};">${escHtml(ev.source_ip)}</span></div>
+                  <div style="font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escHtml(ev.summary)}</div>
+                </div>
+                <div style="font-size: 11px; color: var(--text-muted); text-align: right; flex-shrink: 0;">
+                  <div>${escHtml(ev.source_log)}</div>
+                  <div>${escHtml(ev.created_at || '')}</div>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+      } catch (e) {
+        // Non-fatal dashboard poll
+      }
+    }
+
     // Initial load and periodic polling every 4 seconds
     updateDashboard();
     fetchOffenders();
-    setInterval(() => { updateDashboard(); fetchOffenders(); }, 4000);
+    fetchSecurityAgents();
+    setInterval(() => { updateDashboard(); fetchOffenders(); fetchSecurityAgents(); }, 8000);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
@@ -1414,12 +1501,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 class SentinelDashboard:
     def __init__(self, settings: Settings, storage: StorageEngine, resolver: DeviceResolver, 
                  audit_engine: Optional[NetworkAuditEngine] = None,
-                 offenders_engine: Optional[OffendersAnalyticsEngine] = None):
+                 offenders_engine: Optional[OffendersAnalyticsEngine] = None,
+                 audit_worker: Optional[Any] = None,
+                 access_agent: Optional[Any] = None,
+                 gemini: Optional[Any] = None):
         self.settings = settings
         self.storage = storage
         self.resolver = resolver
         self.audit_engine = audit_engine or NetworkAuditEngine(settings, storage, resolver)
         self.offenders_engine = offenders_engine or OffendersAnalyticsEngine()
+        self.audit_worker = audit_worker
+        self.access_agent = access_agent
+        self.gemini = gemini
         self.app = web.Application(
             client_max_size=12 * 1024 * 1024,
             middlewares=[self._auth_and_csrf_middleware],
@@ -1510,6 +1603,8 @@ class SentinelDashboard:
         self.app.router.add_post("/api/sterile-room/activate", self.handle_api_activate_sterile_room)
         self.app.router.add_post("/api/sterile-room/deactivate", self.handle_api_deactivate_sterile_room)
         self.app.router.add_get("/api/sterile-room/status", self.handle_api_sterile_room_status)
+        self.app.router.add_get("/api/security/agents", self.handle_api_security_agents)
+        self.app.router.add_get("/api/access_events", self.handle_api_access_events)
 
     async def handle_index(self, request: web.Request) -> web.Response:
         return web.Response(text=HTML_TEMPLATE, content_type="text/html")
@@ -1558,6 +1653,11 @@ class SentinelDashboard:
             if not shield_id:
                 return web.json_response({"status": "error", "message": "ID scudo mancante."}, status=400)
             res = set_shield_status(shield_id, status)
+            if hasattr(self.storage, "set_checkpoint"):
+                try:
+                    self.storage.set_checkpoint("shield_states_json", json.dumps(export_shield_states()))
+                except Exception as save_err:
+                    logger.warning(f"Could not persist shield states: {save_err}")
             return web.json_response({"status": "success", "shield": res})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
@@ -1846,6 +1946,92 @@ class SentinelDashboard:
             return web.json_response({"status": "success", **status})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
+
+    async def handle_api_security_agents(self, request: web.Request) -> web.Response:
+        """Returns status and telemetry for the scheduled security audit and access log agents."""
+        latest_audit = self.storage.get_latest_audit() if hasattr(self.storage, "get_latest_audit") else None
+        audit_summary = None
+        if latest_audit:
+            audit_summary = {
+                "timestamp": latest_audit.get("timestamp"),
+                "health_score": latest_audit.get("health_score"),
+                "devices_scanned": latest_audit.get("devices_scanned"),
+                "open_ports_count": latest_audit.get("open_ports_count"),
+                "threats_found": latest_audit.get("threats_found"),
+                "dns_healthy": bool(latest_audit.get("dns_healthy")),
+            }
+
+        l2_host = (
+            self.audit_engine.audit_l2_and_host_health()
+            if hasattr(self.audit_engine, "audit_l2_and_host_health")
+            else {}
+        )
+        audit_agent_info = {
+            "enabled": bool(getattr(self.settings, "audit", None) and self.settings.audit.enabled),
+            "interval_sec": getattr(self.settings.audit, "interval_sec", 21600),
+            "runs_count": getattr(self.audit_worker, "runs_count", 0) if self.audit_worker else 0,
+            "last_run_at": getattr(self.audit_worker, "last_run_at", None) if self.audit_worker else None,
+            "latest_audit": audit_summary,
+            "l2_arp": l2_host.get("l2_arp", {}),
+            "host_metrics": l2_host.get("host_metrics", {}),
+        }
+
+        access_info = (
+            self.access_agent.get_status()
+            if self.access_agent and hasattr(self.access_agent, "get_status")
+            else {
+                "enabled": bool(getattr(self.settings, "access_monitor", None) and self.settings.access_monitor.enabled),
+                "poll_interval_sec": getattr(self.settings.access_monitor, "poll_interval_sec", 30),
+                "scans_count": 0,
+                "last_scan_at": None,
+                "events_detected": 0,
+                "sources": {},
+            }
+        )
+        summary_24h = (
+            self.storage.get_access_event_summary(hours=24)
+            if hasattr(self.storage, "get_access_event_summary")
+            else {"window_hours": 24, "total": 0, "by_type": {}, "by_severity": {}}
+        )
+        recent_events = (
+            self.storage.get_recent_access_events(limit=15)
+            if hasattr(self.storage, "get_recent_access_events")
+            else []
+        )
+
+        gemini_usage = (
+            self.gemini.get_usage_stats()
+            if self.gemini and hasattr(self.gemini, "get_usage_stats")
+            else {
+                "model": getattr(self.settings.gemini, "model", ""),
+                "calls_today": 0,
+                "max_calls_per_day": getattr(self.settings.gemini, "max_calls_per_day", 150),
+                "max_calls_per_minute": getattr(self.settings.gemini, "max_calls_per_minute", 10),
+                "tokens_today": 0,
+                "budget_blocked_calls": 0,
+                "circuit_open": False,
+            }
+        )
+
+        return web.json_response({
+            "audit_agent": audit_agent_info,
+            "gemini_usage": gemini_usage,
+            "access_monitor": {
+                **access_info,
+                "summary_24h": summary_24h,
+                "recent_events": recent_events,
+            },
+        })
+
+    async def handle_api_access_events(self, request: web.Request) -> web.Response:
+        """Returns recent access/intrusion events detected from host and service logs."""
+        try:
+            limit = min(100, max(1, int(request.query.get("limit", "25"))))
+        except ValueError:
+            limit = 25
+        events = self.storage.get_recent_access_events(limit=limit) if hasattr(self.storage, "get_recent_access_events") else []
+        summary = self.storage.get_access_event_summary(hours=24) if hasattr(self.storage, "get_access_event_summary") else {}
+        return web.json_response({"events": events, "summary_24h": summary})
 
     async def start(self):
         host = self.settings.dashboard.host

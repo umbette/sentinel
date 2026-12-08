@@ -1,14 +1,46 @@
 import asyncio
 import base64
 import logging
+import re
 import socket
 import time
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple, Any
+from pathlib import Path
+from typing import Dict, Optional, Set, Tuple, Any
 import aiohttp
 from src.config import Settings
 
 logger = logging.getLogger("sentinel.device_resolver")
+_MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
+
+
+def _normalize_mac(mac: Optional[str]) -> str:
+    if not mac:
+        return ""
+    cleaned = mac.strip().upper().replace("-", ":")
+    if not _MAC_RE.match(cleaned) or cleaned == "00:00:00:00:00:00":
+        return ""
+    return cleaned
+
+
+def _read_arp_mac_table(arp_path: str = "/proc/net/arp") -> Dict[str, str]:
+    """Reads Linux ARP cache (/proc/net/arp) returning {ip: MAC} for resolved hosts."""
+    mapping: Dict[str, str] = {}
+    path = Path(arp_path)
+    if not path.is_file():
+        return mapping
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) >= 4:
+                ip_addr = parts[0].strip()
+                mac = _normalize_mac(parts[3])
+                if ip_addr and mac:
+                    mapping[ip_addr] = mac
+    except Exception:
+        pass
+    return mapping
 
 DEVICE_KEYWORDS = [
     # Budget Android TV Box / AOSP Clones (Peachpit / Badbox botnet targets)
@@ -22,7 +54,7 @@ DEVICE_KEYWORDS = [
     # Kids & Youth Devices (Tablets, Study, School laptops)
     (["kid", "kids", "teen", "bambino", "scuola", "school", "classroom", "fire-kids", "kurio"], "🧒", "YOUTH_DEVICE"),
     # Mobile & Tablets
-    (["iphone", "ipad", "android", "galaxy", "pixel", "xiaomi", "redmi", "oppo", "huawei", "oneplus", "phone"], "📱", "MOBILE"),
+    (["iphone", "ipad", "android", "galaxy", "pixel", "xiaomi", "redmi", "poco", "oppo", "huawei", "oneplus", "realme", "motorola", "phone"], "📱", "MOBILE"),
     # Gaming Consoles (Nintendo Switch, PS5, Xbox, Steam Deck)
     (["switch", "nintendo", "playstation", "ps5", "ps4", "ps3", "xbox", "steamdeck", "steam-deck"], "🎮", "GAMING_CONSOLE"),
     # Robot Vacuums (Roborock, Dreame, Ecovacs, Roomba)
@@ -34,7 +66,7 @@ DEVICE_KEYWORDS = [
     # Climate, Heat Pumps & HVAC (MELCloud, Mitsubishi, Daikin, Tado, Netatmo)
     (["melcloud", "mitsubishi", "clima", "aircon", "heatpump", "daikin", "tado", "netatmo"], "❄️", "SMART_APPLIANCE"),
     # IP Cameras & Video Doorbells (Reolink, Ring, Tapo, V380, Xiongmai, Yi, Imou)
-    (["camera", "cam", "webcam", "reolink", "ring", "nest", "tapo", "v380", "xiongmai", "imou", "ezviz", "yi-camera", "cctv", "dahua", "hikvision"], "📷", "IP_CAMERA"),
+    (["camera", "cam", "webcam", "reolink", "ring", "blink", "arlo", "eufy", "nest", "tapo", "v380", "xiongmai", "imou", "ezviz", "yi-camera", "cctv", "dahua", "hikvision"], "📷", "IP_CAMERA"),
     # Smart Plugs & Relays (Shelly, Sonoff, Gosund, Meross)
     (["smartplug", "smart-plug", "plug", "relay", "sonoff", "shelly", "tasmota", "gosund", "meross", "blitzwolf"], "🔌", "SMART_PLUG"),
     # Smart Home Hubs & IoT (Tuya, Hue, Alexa, Smart Things)
@@ -54,13 +86,16 @@ class DeviceInfo:
     icon: str
     device_type: str
     display_name: str
+    mac: str = ""
+    is_known_static: bool = False
 
 class DeviceResolver:
     """
-    Enriches raw client IP addresses with friendly device names and contextual icons.
+    Enriches raw client IP addresses with friendly device names, MACs, and contextual icons.
     1. Queries AdGuard Home /control/clients (configured clients + DHCP auto-clients).
-    2. Falls back to reverse DNS PTR lookup if unlabelled.
-    3. Categorizes devices (Smart TV, Mobile, IoT, Computer) to render rich push notifications.
+    2. Reads local Linux ARP table (/proc/net/arp) for stable MAC identification.
+    3. Falls back to reverse DNS PTR lookup if unlabelled.
+    4. Categorizes devices (Smart TV, Mobile, IoT, Computer) to render rich push notifications.
     """
     def __init__(self, settings: Settings, ttl_sec: int = 1800, storage: Optional[Any] = None):
         self.settings = settings
@@ -69,7 +104,22 @@ class DeviceResolver:
         # Cache: ip -> (DeviceInfo, timestamp)
         self._cache: Dict[str, Tuple[DeviceInfo, float]] = {}
         self._last_adguard_fetch = 0.0
-        self._adguard_clients: Dict[str, str] = {} # ip -> client name
+        self._adguard_clients: Dict[str, str] = {}  # ip -> client name
+        self._adguard_static_ips: Set[str] = set()
+        self._adguard_macs: Dict[str, str] = {}     # ip -> MAC
+        self._arp_cache: Dict[str, str] = {}
+        self._last_arp_fetch = 0.0
+
+    def get_mac(self, client_ip: str) -> str:
+        """Returns known MAC address from AdGuard clients or local ARP table."""
+        mac = self._adguard_macs.get(client_ip, "")
+        if mac:
+            return mac
+        now = time.time()
+        if (now - self._last_arp_fetch) > 30.0:
+            self._arp_cache = _read_arp_mac_table()
+            self._last_arp_fetch = now
+        return self._arp_cache.get(client_ip, "")
 
     def categorize_device(self, name_or_hostname: str) -> Tuple[str, str]:
         """Categorizes a device based on its name and returns (icon, device_type)."""
@@ -95,23 +145,36 @@ class DeviceResolver:
             async with session.get(url, headers=headers, timeout=5.0) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    mapping = {}
+                    mapping: Dict[str, str] = {}
+                    static_ips: Set[str] = set()
+                    mac_mapping: Dict[str, str] = {}
 
                     # 1. Configured static clients
                     for client in (data.get("clients") or []):
                         name = client.get("name", "").strip()
-                        for cid in client.get("ids", []):
-                            if name and cid:
-                                mapping[cid.strip()] = name
+                        cids = [str(cid).strip() for cid in (client.get("ids") or []) if cid]
+                        client_macs = [_normalize_mac(cid) for cid in cids if _normalize_mac(cid)]
+                        client_ips = [cid for cid in cids if not _normalize_mac(cid)]
+                        for cip in client_ips:
+                            if name:
+                                mapping[cip] = name
+                            static_ips.add(cip)
+                            if client_macs:
+                                mac_mapping[cip] = client_macs[0]
 
-                    # 2. Auto-discovered DHCP clients
+                    # 2. Auto-discovered DHCP/ARP clients
                     for auto_client in (data.get("auto_clients") or []):
                         name = auto_client.get("name", "").strip()
                         ip = auto_client.get("ip", "").strip()
+                        mac = _normalize_mac(auto_client.get("mac"))
                         if name and ip and ip not in mapping:
                             mapping[ip] = name
+                        if mac and ip and ip not in mac_mapping:
+                            mac_mapping[ip] = mac
 
                     self._adguard_clients = mapping
+                    self._adguard_static_ips = static_ips
+                    self._adguard_macs = mac_mapping
                     self._last_adguard_fetch = now
                     logger.info(f"Loaded {len(self._adguard_clients)} client device labels from AdGuard Home.")
                 else:
@@ -135,7 +198,7 @@ class DeviceResolver:
 
     async def resolve(self, client_ip: str, session: Optional[aiohttp.ClientSession] = None) -> DeviceInfo:
         """
-        Resolves a client IP into a DeviceInfo object with icon, friendly name, and display text.
+        Resolves a client IP into a DeviceInfo object with icon, friendly name, MAC, and display text.
         """
         now = time.time()
         if client_ip in self._cache:
@@ -143,26 +206,32 @@ class DeviceResolver:
             if (now - cached_at) < self.ttl_sec:
                 return device
 
+        # Fetch AdGuard clients mapping if session provided
+        if session:
+            await self._fetch_adguard_clients(session)
+
+        resolved_mac = self.get_mac(client_ip)
+        is_static = client_ip in self._adguard_static_ips
+
         # 0. Check persistent database first if storage engine is present
         if self.storage and hasattr(self.storage, "get_device"):
             try:
                 stored = self.storage.get_device(client_ip)
                 if stored and stored.get("hostname") and stored["hostname"] != client_ip:
+                    stored_mac = _normalize_mac(stored.get("mac")) or resolved_mac
                     device = DeviceInfo(
                         ip=client_ip,
                         name=stored["hostname"],
                         icon=stored.get("icon", "🔌"),
                         device_type=stored.get("category", "DEVICE"),
-                        display_name=f"{stored.get('icon', '🔌')} {stored['hostname']} ({client_ip})"
+                        display_name=f"{stored.get('icon', '🔌')} {stored['hostname']} ({client_ip})",
+                        mac=stored_mac,
+                        is_known_static=is_static,
                     )
                     self._cache[client_ip] = (device, now)
                     return device
             except Exception:
                 pass
-
-        # Fetch AdGuard clients mapping if session provided
-        if session:
-            await self._fetch_adguard_clients(session)
 
         # 1. Look in AdGuard Home clients
         friendly_name = self._adguard_clients.get(client_ip)
@@ -187,7 +256,9 @@ class DeviceResolver:
             name=name,
             icon=icon,
             device_type=dev_type,
-            display_name=display
+            display_name=display,
+            mac=resolved_mac,
+            is_known_static=is_static,
         )
 
         self._cache[client_ip] = (device, now)

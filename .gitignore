@@ -19,5 +19,6 @@ private/
 custom_vault.yaml
 *.local.yaml
 *.local.json
+docker-compose.override.yml
 
 extension/_metadata/

@@ -1,7 +1,28 @@
 import os
+import ipaddress
 import sqlite3
 import datetime
 from typing import Optional, List, Dict, Any
+
+_GENERIC_HOSTNAMES = {"localhost", "unknown", "device", "dispositivo", "android-dhcp"}
+
+
+def _normalize_mac(mac: str) -> str:
+    cleaned = (mac or "").strip().upper().replace("-", ":")
+    if not cleaned or cleaned == "00:00:00:00:00:00":
+        return ""
+    return cleaned
+
+
+def _is_meaningful_hostname(hostname: str, ip: str = "") -> bool:
+    h = (hostname or "").strip()
+    if not h or h == ip or h.lower() in _GENERIC_HOSTNAMES:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        return True
 
 class StorageEngine:
     def __init__(self, db_path: str = "/app/data/hunter_decisions.db"):
@@ -89,6 +110,22 @@ class StorageEngine:
                 report_json TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_history(timestamp);
+
+            CREATE TABLE IF NOT EXISTS access_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_log TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                source_ip TEXT NOT NULL,
+                target_user TEXT DEFAULT '',
+                target_service TEXT DEFAULT '',
+                attempts_count INTEGER DEFAULT 1,
+                summary TEXT NOT NULL,
+                status TEXT DEFAULT 'DETECTED',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_access_events_created ON access_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_access_events_ip ON access_events(source_ip);
             """)
 
     def get_checkpoint(self, key: str = "last_query_time") -> Optional[str]:
@@ -222,32 +259,102 @@ class StorageEngine:
                       category: str = "DEVICE", icon: str = "🔌", default_status: str = "APPROVED",
                       notes: str = "") -> tuple[bool, Dict[str, Any]]:
         """
-        Upserts a device by IP address.
+        Upserts a device by IP, deduplicating known devices across DHCP IP changes via MAC or meaningful hostname.
         Returns (is_new, device_dict).
-        If already exists, updates last_seen and any non-empty metadata.
         """
+        norm_mac = _normalize_mac(mac)
+        clean_host = (hostname or "").strip()
+        meaningful_host = _is_meaningful_hostname(clean_host, ip)
+
         with self._get_connection() as conn:
             existing = conn.execute("SELECT * FROM network_devices WHERE ip = ?", (ip,)).fetchone()
             if existing:
                 conn.execute("""
                 UPDATE network_devices 
                 SET last_seen = CURRENT_TIMESTAMP,
-                    hostname = CASE WHEN (hostname = '' OR hostname IS NULL) AND ? != '' THEN ? ELSE hostname END,
+                    hostname = CASE WHEN (hostname = '' OR hostname IS NULL OR hostname = ip) AND ? != '' THEN ? ELSE hostname END,
                     mac = CASE WHEN (mac = '' OR mac IS NULL) AND ? != '' THEN ? ELSE mac END,
                     vendor = CASE WHEN (vendor = '' OR vendor IS NULL) AND ? != '' THEN ? ELSE vendor END,
                     category = CASE WHEN category = 'DEVICE' AND ? != 'DEVICE' THEN ? ELSE category END,
                     icon = CASE WHEN icon = '🔌' AND ? != '🔌' THEN ? ELSE icon END
                 WHERE ip = ?
-                """, (hostname, hostname, mac, mac, vendor, vendor, category, category, icon, icon, ip))
+                """, (clean_host, clean_host, norm_mac, norm_mac, vendor, vendor, category, category, icon, icon, ip))
                 row = conn.execute("SELECT * FROM network_devices WHERE ip = ?", (ip,)).fetchone()
                 return False, dict(row)
-            else:
+
+            # Check if this physical device is already known under another DHCP IP (by MAC or meaningful hostname)
+            matched = None
+            if norm_mac:
+                matched = conn.execute(
+                    "SELECT * FROM network_devices WHERE UPPER(mac) = ? ORDER BY last_seen DESC LIMIT 1",
+                    (norm_mac,)
+                ).fetchone()
+            if matched is None and meaningful_host:
+                matched = conn.execute(
+                    "SELECT * FROM network_devices WHERE LOWER(hostname) = LOWER(?) ORDER BY last_seen DESC LIMIT 1",
+                    (clean_host,)
+                ).fetchone()
+
+            if matched:
+                old_ip = matched["ip"]
+                merged_host = matched["hostname"] if _is_meaningful_hostname(matched["hostname"], old_ip) else clean_host
+                merged_mac = _normalize_mac(matched["mac"]) or norm_mac
+                merged_vendor = matched["vendor"] or vendor
+                merged_cat = matched["category"] if matched["category"] != "DEVICE" else category
+                merged_icon = matched["icon"] if matched["icon"] != "🔌" else icon
+                # Migrate the known device record to its new DHCP IP cleanly (avoids duplicate tiles & false alerts)
                 conn.execute("""
-                INSERT INTO network_devices (ip, mac, hostname, vendor, category, icon, approval_status, first_seen, last_seen, notes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)
-                """, (ip, mac, hostname, vendor, category, icon, default_status, notes))
+                UPDATE network_devices
+                SET ip = ?,
+                    last_seen = CURRENT_TIMESTAMP,
+                    hostname = ?,
+                    mac = ?,
+                    vendor = ?,
+                    category = ?,
+                    icon = ?
+                WHERE ip = ?
+                """, (ip, merged_host, merged_mac, merged_vendor, merged_cat, merged_icon, old_ip))
                 row = conn.execute("SELECT * FROM network_devices WHERE ip = ?", (ip,)).fetchone()
-                return True, dict(row)
+                return False, dict(row)
+
+            conn.execute("""
+            INSERT INTO network_devices (ip, mac, hostname, vendor, category, icon, approval_status, first_seen, last_seen, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)
+            """, (ip, norm_mac, clean_host, vendor, category, icon, default_status, notes))
+            row = conn.execute("SELECT * FROM network_devices WHERE ip = ?", (ip,)).fetchone()
+            return True, dict(row)
+
+    def deduplicate_devices(self) -> int:
+        """
+        Merges duplicate network_devices rows sharing the same meaningful APPROVED hostname
+        or the same non-empty MAC address, keeping the most recently seen entry.
+        """
+        removed = 0
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM network_devices ORDER BY last_seen DESC, first_seen DESC"
+            ).fetchall()
+            seen_macs: set[str] = set()
+            seen_hosts: set[str] = set()
+            for r in rows:
+                ip = r["ip"]
+                mac = _normalize_mac(r["mac"])
+                host = (r["hostname"] or "").strip()
+                status = r["approval_status"]
+                if mac:
+                    if mac in seen_macs:
+                        conn.execute("DELETE FROM network_devices WHERE ip = ?", (ip,))
+                        removed += 1
+                        continue
+                    seen_macs.add(mac)
+                if status == "APPROVED" and _is_meaningful_hostname(host, ip):
+                    hkey = host.lower()
+                    if hkey in seen_hosts:
+                        conn.execute("DELETE FROM network_devices WHERE ip = ?", (ip,))
+                        removed += 1
+                        continue
+                    seen_hosts.add(hkey)
+        return removed
 
     def get_devices(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
@@ -296,3 +403,58 @@ class StorageEngine:
                 d["report"] = json.loads(d["report_json"])
                 return d
             return None
+
+    def record_access_event(
+        self,
+        source_log: str,
+        event_type: str,
+        severity: str,
+        source_ip: str,
+        summary: str,
+        target_user: str = "",
+        target_service: str = "",
+        attempts_count: int = 1,
+        status: str = "DETECTED",
+    ) -> int:
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO access_events
+                (source_log, event_type, severity, source_ip, target_user, target_service, attempts_count, summary, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (source_log, event_type, severity, source_ip, target_user, target_service, attempts_count, summary, status),
+            )
+            return cursor.lastrowid
+
+    def get_recent_access_events(self, limit: int = 25) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, source_log, event_type, severity, source_ip, target_user, target_service, attempts_count, summary, status, created_at "
+                "FROM access_events ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_access_event_summary(self, hours: int = 24) -> Dict[str, Any]:
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._get_connection() as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM access_events WHERE created_at >= ?",
+                (cutoff,),
+            ).fetchone()[0]
+            by_type = {
+                r["event_type"]: r["cnt"]
+                for r in conn.execute(
+                    "SELECT event_type, COUNT(*) as cnt FROM access_events WHERE created_at >= ? GROUP BY event_type",
+                    (cutoff,),
+                ).fetchall()
+            }
+            by_severity = {
+                r["severity"]: r["cnt"]
+                for r in conn.execute(
+                    "SELECT severity, COUNT(*) as cnt FROM access_events WHERE created_at >= ? GROUP BY severity",
+                    (cutoff,),
+                ).fetchall()
+            }
+            return {"window_hours": hours, "total": total, "by_type": by_type, "by_severity": by_severity}

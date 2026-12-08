@@ -14,7 +14,7 @@ class AdGuardConfig(BaseModel):
     username: str = ""
     password: str = ""
     poll_interval_sec: int = 15
-    batch_limit: int = 200
+    batch_limit: int = 500
 
     @property
     def base_url(self) -> str:
@@ -28,8 +28,12 @@ class HomeAssistantConfig(BaseModel):
 
 class GeminiConfig(BaseModel):
     api_key: str = ""
-    model: str = "gemini-2.0-flash"
-    timeout_sec: float = 5.0
+    model: str = "gemini-4-hydrogen"
+    timeout_sec: float = 15.0
+    thinking_budget: int = 0
+    max_calls_per_minute: int = 10
+    max_calls_per_day: int = 150
+    circuit_breaker_sec: int = 900
 
 class HeuristicsConfig(BaseModel):
     entropy_threshold: float = 3.85
@@ -54,6 +58,29 @@ class AdmissionConfig(BaseModel):
 class AuditConfig(BaseModel):
     enabled: bool = True
     retrospective_hours: int = 48
+    interval_sec: int = 21600
+    startup_delay_sec: int = 45
+    check_ports: bool = True
+    alert_score_threshold: int = 75
+    alert_cooldown_sec: int = 21600
+
+class AccessMonitorConfig(BaseModel):
+    enabled: bool = True
+    poll_interval_sec: int = 30
+    window_sec: int = 300
+    ssh_fail_threshold: int = 5
+    ha_fail_threshold: int = 3
+    ufw_scan_ports_threshold: int = 5
+    ufw_burst_threshold: int = 20
+    http_auth_fail_threshold: int = 8
+    http_scan_threshold: int = 15
+    alert_cooldown_sec: int = 21600
+    auth_log_path: str = "/host_logs/var_log/auth.log"
+    fail2ban_log_path: str = "/host_logs/var_log/fail2ban.log"
+    ufw_log_path: str = "/host_logs/var_log/ufw.log"
+    ha_log_path: str = "/host_logs/ha_config/home-assistant.log"
+    caddy_log_path: str = "/host_logs/caddy/access.log"
+    alert_on_external_ssh_success: bool = True
 
 class Settings(BaseSettings):
     adguard: AdGuardConfig = Field(default_factory=AdGuardConfig)
@@ -64,6 +91,7 @@ class Settings(BaseSettings):
     dashboard: DashboardConfig = Field(default_factory=DashboardConfig)
     admission: AdmissionConfig = Field(default_factory=AdmissionConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
+    access_monitor: AccessMonitorConfig = Field(default_factory=AccessMonitorConfig)
 
     @classmethod
     def load(cls, config_path: str = "/app/config.yaml") -> "Settings":

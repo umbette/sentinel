@@ -268,6 +268,68 @@ class Dispatcher:
 
         return notified
 
+    async def send_security_alert(
+        self,
+        title: str,
+        message: str,
+        markdown_message: str,
+        tag: str,
+        notification_id: str,
+        actions: Optional[List[dict]] = None,
+    ) -> bool:
+        """
+        Dispatches a security audit or access-log intrusion alert to Home Assistant
+        (mobile push notification + persistent UI notification).
+        """
+        session = await self.get_session()
+        base_ha_url = self.settings.home_assistant.base_url
+        headers = {
+            "Authorization": f"Bearer {self.settings.home_assistant.token}",
+            "Content-Type": "application/json",
+        }
+
+        data_payload = {
+            "tag": tag,
+            "url": "/notifications",
+            "clickAction": "/notifications",
+        }
+        if actions:
+            data_payload["actions"] = actions
+
+        mobile_url = f"{base_ha_url}/api/services/notify/{self.settings.home_assistant.notify_service}"
+        payload = {
+            "title": title,
+            "message": message,
+            "data": data_payload,
+        }
+
+        notified = False
+        try:
+            async with session.post(mobile_url, headers=headers, json=payload, timeout=5.0) as resp:
+                if resp.status in (200, 201):
+                    logger.info(f"Dispatched security alert '{tag}' to {self.settings.home_assistant.notify_service}")
+                    notified = True
+                else:
+                    text = await resp.text()
+                    logger.warning(f"Failed to send security mobile alert: HTTP {resp.status} - {text}")
+        except Exception as e:
+            logger.warning(f"Error sending security mobile alert: {e}")
+
+        persistent_url = f"{base_ha_url}/api/services/persistent_notification/create"
+        persistent_payload = {
+            "notification_id": notification_id,
+            "title": title,
+            "message": markdown_message,
+        }
+        try:
+            async with session.post(persistent_url, headers=headers, json=persistent_payload, timeout=5.0) as p_resp:
+                if p_resp.status in (200, 201):
+                    logger.info(f"Created persistent notification '{notification_id}' in Home Assistant UI")
+        except Exception as e:
+            logger.warning(f"Error creating persistent security notification: {e}")
+
+        return notified
+
     # -------------------------------------------------------------
     # 3. Outbound WebSocket Event Subscription (Zero Inbound Ports)
     # -------------------------------------------------------------
@@ -375,9 +437,22 @@ class Dispatcher:
             self.storage.record_decision(f"*.{apex}", "GLOBAL", "ALLOW", expires_at=expires_at, notes="Whitelisted 30 days via mobile app")
             logger.info(f"Recorded 30-day snooze decision for *.{apex} until {expires_at}")
 
+        elif verb == "IGNORA_ACCESS":
+            # 30-day snooze for access monitor event (domain holds event_type, client_ip holds source_ip)
+            self.storage.set_cooldown(
+                f"access:{domain}:{client_ip}",
+                "GLOBAL",
+                duration_seconds=30 * 86400,
+                reason="ACCESS_IGNORED_BY_USER",
+            )
+            logger.info(f"Recorded 30-day snooze for access event {domain} from {client_ip}")
+
         # Dismiss persistent notification from Home Assistant UI upon resolution
         if verb in ("APPROVA_DEVICE", "QUARANTENA_DEVICE"):
             clean_id = f"sentinel_device_{domain.replace('.', '_')}"
+        elif verb == "IGNORA_ACCESS":
+            safe_ip = client_ip.replace(".", "_").replace(":", "_")
+            clean_id = f"sentinel_access_{domain.lower()}_{safe_ip}"
         else:
             clean_id = f"hunter_{domain.replace('.', '_')}"
         dismiss_url = f"{self.settings.home_assistant.base_url}/api/services/persistent_notification/dismiss"

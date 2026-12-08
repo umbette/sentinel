@@ -30,10 +30,34 @@ class IngestionWorker:
         self._running = False
         # In-memory recent notification cache: domain -> timestamp to avoid alert storm
         self._notified_cache: Dict[str, float] = {}
+        self._triage_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+        self._triage_workers: List[asyncio.Task] = []
+        self._inflight_domains: set[str] = set()
+        # Anti-DGA-flood fuse: client_ip -> list of (timestamp, domain)
+        self._dga_flood_buckets: Dict[str, List[tuple]] = {}
+
+    async def _triage_worker(self, worker_id: int):
+        """Asynchronous worker evaluating flagged DNS anomalies via Gemini without blocking AdGuard polling."""
+        while True:
+            task_item = await self._triage_queue.get()
+            domain = task_item.get("domain", "")
+            try:
+                await self._triage_candidate(**task_item)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"Triage worker-{worker_id} error for {domain}: {exc}")
+            finally:
+                self._inflight_domains.discard(domain)
+                self._triage_queue.task_done()
 
     async def run(self):
         self._running = True
         logger.info("Starting IngestionWorker polling loop...")
+        self._triage_workers = [
+            asyncio.create_task(self._triage_worker(i), name=f"GeminiTriageWorker-{i}")
+            for i in range(2)
+        ]
 
         auth = aiohttp.BasicAuth(self.settings.adguard.username, self.settings.adguard.password)
         base_url = self.settings.adguard.base_url
@@ -56,33 +80,40 @@ class IngestionWorker:
 
         last_cleanup = datetime.datetime.now(datetime.timezone.utc)
 
-        while self._running:
-            try:
-                session = await self.dispatcher.get_session()
-                # Query the latest entries from AdGuard querylog (forward ingestion)
-                url = f"{base_url}/control/querylog?limit={batch_limit}"
-                async with session.get(url, auth=auth, timeout=10.0) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        entries = data.get("data") or []
-                        await self._process_entries(entries)
-                    else:
-                        logger.warning(f"AdGuard querylog returned HTTP {resp.status}")
+        try:
+            while self._running:
+                try:
+                    session = await self.dispatcher.get_session()
+                    # Query the latest entries from AdGuard querylog (forward ingestion)
+                    url = f"{base_url}/control/querylog?limit={batch_limit}"
+                    async with session.get(url, auth=auth, timeout=10.0) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            entries = data.get("data") or []
+                            await self._process_entries(entries)
+                        else:
+                            logger.warning(f"AdGuard querylog returned HTTP {resp.status}")
 
-                # Periodic maintenance every 10 minutes
-                now = datetime.datetime.now(datetime.timezone.utc)
-                if (now - last_cleanup).total_seconds() > self.settings.heuristics.cleanup_interval_sec:
-                    self.heuristics.cleanup_stale_buckets()
-                    pruned = self.storage.cleanup_expired_decisions()
-                    logger.info(f"Periodic maintenance executed. Pruned {pruned} expired snooze decisions.")
-                    last_cleanup = now
+                    # Periodic maintenance every 10 minutes
+                    now = datetime.datetime.now(datetime.timezone.utc)
+                    if (now - last_cleanup).total_seconds() > self.settings.heuristics.cleanup_interval_sec:
+                        self.heuristics.cleanup_stale_buckets()
+                        pruned = self.storage.cleanup_expired_decisions()
+                        logger.info(f"Periodic maintenance executed. Pruned {pruned} expired snooze decisions.")
+                        last_cleanup = now
 
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Error in ingestion polling cycle: {e}")
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.error(f"Error in ingestion polling cycle: {e}")
 
-            await asyncio.sleep(poll_interval)
+                await asyncio.sleep(poll_interval)
+        finally:
+            for w in self._triage_workers:
+                w.cancel()
+            if self._triage_workers:
+                await asyncio.gather(*self._triage_workers, return_exceptions=True)
+            self._triage_workers = []
 
     async def _process_entries(self, entries: List[Dict[str, Any]]):
         if not entries:
@@ -121,28 +152,43 @@ class IngestionWorker:
             is_lan = True
             try:
                 parsed_ip = ipaddress.ip_address(client_ip)
-                if parsed_ip.is_loopback or parsed_ip in ipaddress.ip_network("172.16.0.0/12"):
+                if (
+                    parsed_ip.is_loopback
+                    or parsed_ip.is_link_local
+                    or parsed_ip.is_multicast
+                    or parsed_ip.is_unspecified
+                    or parsed_ip in ipaddress.ip_network("172.16.0.0/12")
+                ):
                     is_lan = False
             except ValueError:
                 is_lan = False
 
+            dev_info = None
             if is_lan:
-                default_status = "PENDING" if getattr(self.settings, "admission", None) and self.settings.admission.enabled else "APPROVED"
+                session = await self.dispatcher.get_session()
+                dev_info = await self.dispatcher.device_resolver.resolve(client_ip, session)
+                mac = getattr(dev_info, "mac", "") or ""
+                is_static = bool(getattr(dev_info, "is_known_static", False))
+                admission_enabled = bool(getattr(self.settings, "admission", None) and self.settings.admission.enabled)
+                default_status = "APPROVED" if (is_static or not admission_enabled) else "PENDING"
+
                 is_new, device_record = self.storage.upsert_device(
                     ip=client_ip,
+                    mac=mac,
+                    hostname=dev_info.name,
+                    category=dev_info.device_type,
+                    icon=dev_info.icon,
                     default_status=default_status
                 )
-                if is_new:
-                    logger.info(f"🔔 New network device detected: {client_ip}")
-                    session = await self.dispatcher.get_session()
-                    dev_info = await self.dispatcher.device_resolver.resolve(client_ip, session)
-                    self.storage.upsert_device(
-                        ip=client_ip,
-                        hostname=dev_info.name,
-                        category=dev_info.device_type,
-                        icon=dev_info.icon
-                    )
-                    if getattr(self.settings, "admission", None) and self.settings.admission.notify_on_new_device:
+                if is_new and not is_static:
+                    logger.info(f"🔔 New network device detected: {client_ip} ({dev_info.name})")
+                    alert_identity = mac or (dev_info.name if dev_info.name != client_ip else client_ip)
+                    alert_key = f"device_alert:{alert_identity}"
+                    if (
+                        getattr(self.settings, "admission", None)
+                        and self.settings.admission.notify_on_new_device
+                        and not self.storage.is_in_cooldown(alert_key, "GLOBAL")
+                    ):
                         await self.dispatcher.send_new_device_alert(
                             ip=client_ip,
                             name=dev_info.name,
@@ -150,7 +196,13 @@ class IngestionWorker:
                             category=dev_info.device_type,
                             quarantine=self.settings.admission.quarantine_unapproved
                         )
-                    if getattr(self.settings, "admission", None) and self.settings.admission.enabled and self.settings.admission.quarantine_unapproved:
+                        self.storage.set_cooldown(alert_key, "GLOBAL", duration_seconds=86400, reason="DEVICE_ALERT")
+                    if admission_enabled and self.settings.admission.quarantine_unapproved:
+                        await self.dispatcher.inject_adguard_rule(f"||*$client={client_ip}")
+                elif device_record.get("approval_status") == "BLOCKED":
+                    # Re-enforce quarantine if a blocked device changed DHCP IP
+                    if (datetime.datetime.now().timestamp() - self._notified_cache.get(f"quarantine:{client_ip}", 0)) >= 300:
+                        self._notified_cache[f"quarantine:{client_ip}"] = datetime.datetime.now().timestamp()
                         await self.dispatcher.inject_adguard_rule(f"||*$client={client_ip}")
 
             # 1. Check existing decisions (whitelists / blocks)
@@ -273,55 +325,142 @@ class IngestionWorker:
             is_dga, entropy, flagged_label = self.heuristics.evaluate_entropy(domain)
 
             if is_dga or is_burst:
-                # Check persistent SQLite cooldown (e.g. previously evaluated as benign)
+                # Check persistent SQLite cooldown (e.g. previously evaluated as benign or already notified telemetry)
                 if self.storage.is_in_cooldown(domain, client_ip):
+                    continue
+
+                apex = self.heuristics.get_apex(domain) if hasattr(self.heuristics, "get_apex") else domain
+                burst_cooldown_key = f"burst_apex:{apex}"
+                if is_burst and not is_dga and self.storage.is_in_cooldown(burst_cooldown_key, client_ip):
                     continue
 
                 # Debounce notifications (10 minutes per domain)
                 now_ts = datetime.datetime.now().timestamp()
                 last_alert = self._notified_cache.get(domain, 0)
-                if (now_ts - last_alert) < 600:
+                if (now_ts - last_alert) < 600 or domain in self._inflight_domains:
                     continue
                 self._notified_cache[domain] = now_ts
 
+                # Anti-DGA-flood fuse: prevent a compromised client from burning Gemini quota
+                if is_dga:
+                    if self.storage.is_in_cooldown("dga_flood", client_ip):
+                        continue
+                    bucket = [
+                        (ts, d)
+                        for ts, d in self._dga_flood_buckets.get(client_ip, [])
+                        if (now_ts - ts) <= 60.0
+                    ]
+                    if all(d != domain for _, d in bucket):
+                        bucket.append((now_ts, domain))
+                    self._dga_flood_buckets[client_ip] = bucket
+                    if len(bucket) >= 5:
+                        logger.warning(
+                            f"🚨 DGA FLOOD DETECTED from {client_ip} ({len(bucket)} distinct DGA domains in 60s). Engaging Gemini quota fuse."
+                        )
+                        self.storage.set_cooldown("dga_flood", client_ip, duration_seconds=600, reason="DGA_FLOOD_FUSE")
+                        self.storage.record_candidate(
+                            domain=domain,
+                            client_ip=client_ip,
+                            entropy=entropy,
+                            classification="DGA_FLOOD",
+                            summary=f"Rilevato flood DGA ({len(bucket)} domini casuali in 60s) da {client_ip}. Fuse anti-consumo AI attivato.",
+                            status="NOTIFIED",
+                        )
+                        await self.dispatcher.send_mobile_alert(
+                            domain=domain,
+                            client_ip=client_ip,
+                            classification="DGA_FLOOD",
+                            summary=f"🚨 Flood DGA rilevato ({len(bucket)} domini algoritmici in 60s da {client_ip}). Possibile malware attivo.",
+                            suggested_rule=f"||*$client={client_ip}",
+                        )
+                        continue
+
                 logger.info(f"Flagged anomaly: domain={domain}, client={client_ip}, DGA={is_dga} (H={entropy}), Burst={is_burst} ({burst_count} req)")
 
-                # Record candidate in SQLite
-                candidate_id = self.storage.record_candidate(
-                    domain=domain,
-                    client_ip=client_ip,
-                    entropy=entropy,
-                    status="PENDING"
-                )
+                if dev_info is None:
+                    session = await self.dispatcher.get_session()
+                    dev_info = await self.dispatcher.device_resolver.resolve(client_ip, session)
 
-                # Query Gemini classification (with 5s timeout & fallback)
-                audit = await self.gemini.classify_domain(
-                    domain=domain,
-                    client_ip=client_ip,
-                    entropy=entropy,
-                    burst_count=burst_count,
-                    is_dga=is_dga
-                )
+                triage_payload = {
+                    "domain": domain,
+                    "client_ip": client_ip,
+                    "entropy": entropy,
+                    "burst_count": burst_count,
+                    "is_dga": is_dga,
+                    "is_burst": is_burst,
+                    "burst_cooldown_key": burst_cooldown_key,
+                    "device_name": getattr(dev_info, "name", ""),
+                    "device_category": getattr(dev_info, "device_type", ""),
+                }
 
-                # Check classification: if BENIGN or low risk (< 0.40), dismiss candidate with 24h cooldown without creating dangerous wildcard rules
-                if audit.classification == "BENIGN" or audit.risk_score < 0.40:
-                    logger.info(f"Dismissing benign candidate with 24h cooldown: {domain} (risk={audit.risk_score})")
-                    self.storage.update_candidate_status(candidate_id, "DISMISSED", classification=audit.classification, summary=audit.summary)
-                    self.storage.set_cooldown(domain, client_ip, duration_seconds=86400, reason="BENIGN")
-                    continue
-
-                # Only send interactive Home Assistant push notification for actionable threats / telemetry
-                notified = await self.dispatcher.send_mobile_alert(
-                    domain=domain,
-                    client_ip=client_ip,
-                    classification=audit.classification,
-                    summary=audit.summary,
-                    suggested_rule=audit.suggested_rule
-                )
-
-                if notified:
-                    self.storage.update_candidate_status(candidate_id, "NOTIFIED", classification=audit.classification, summary=audit.summary)
+                if self._triage_workers:
+                    try:
+                        self._inflight_domains.add(domain)
+                        self._triage_queue.put_nowait(triage_payload)
+                    except asyncio.QueueFull:
+                        self._inflight_domains.discard(domain)
+                        logger.warning(f"Gemini triage queue full; skipping {domain}")
+                else:
+                    await self._triage_candidate(**triage_payload)
 
         # Update high-water mark
         if newest_timestamp and newest_timestamp != current_checkpoint:
             self.storage.set_checkpoint("last_query_time", newest_timestamp)
+
+    async def _triage_candidate(
+        self,
+        domain: str,
+        client_ip: str,
+        entropy: float,
+        burst_count: int,
+        is_dga: bool,
+        is_burst: bool,
+        burst_cooldown_key: str,
+        device_name: str = "",
+        device_category: str = "",
+    ):
+        """Records, classifies via Gemini, and dispatches alerts/cooldowns for a flagged domain."""
+        candidate_id = self.storage.record_candidate(
+            domain=domain,
+            client_ip=client_ip,
+            entropy=entropy,
+            status="PENDING",
+        )
+
+        audit = await self.gemini.classify_domain(
+            domain=domain,
+            client_ip=client_ip,
+            entropy=entropy,
+            burst_count=burst_count,
+            is_dga=is_dga,
+            device_name=device_name,
+            device_category=device_category,
+        )
+
+        # If BENIGN or low risk (< 0.40), dismiss once with 30-day cooldown to eliminate daily noise
+        if audit.classification == "BENIGN" or audit.risk_score < 0.40:
+            logger.info(f"Dismissing benign candidate with 30d cooldown: {domain} (risk={audit.risk_score})")
+            self.storage.update_candidate_status(candidate_id, "DISMISSED", classification=audit.classification, summary=audit.summary)
+            self.storage.set_cooldown(domain, client_ip, duration_seconds=30 * 86400, reason="BENIGN")
+            if is_burst and not is_dga:
+                self.storage.set_cooldown(burst_cooldown_key, client_ip, duration_seconds=30 * 86400, reason="BENIGN_BURST")
+            return
+
+        # Only send interactive Home Assistant push notification once for actionable threats / telemetry
+        notified = await self.dispatcher.send_mobile_alert(
+            domain=domain,
+            client_ip=client_ip,
+            classification=audit.classification,
+            summary=audit.summary,
+            suggested_rule=audit.suggested_rule,
+        )
+
+        if notified:
+            self.storage.update_candidate_status(candidate_id, "NOTIFIED", classification=audit.classification, summary=audit.summary)
+            if audit.classification != "DGA_MALWARE" and audit.risk_score < 0.75:
+                # Telemetry / low-medium bursts are shown once (30-day global domain cooldown, 7-day apex burst cooldown)
+                self.storage.set_cooldown(domain, "GLOBAL", duration_seconds=30 * 86400, reason=audit.classification or "TELEMETRY_NOTIFIED")
+                if is_burst and not is_dga:
+                    self.storage.set_cooldown(burst_cooldown_key, "GLOBAL", duration_seconds=7 * 86400, reason="TELEMETRY_BURST_NOTIFIED")
+            else:
+                self.storage.set_cooldown(domain, client_ip, duration_seconds=12 * 3600, reason="HIGH_RISK_NOTIFIED")

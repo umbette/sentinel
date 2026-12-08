@@ -683,6 +683,31 @@ def set_shield_status(shield_id: str, new_status: str) -> Dict[str, Any]:
         state["paused_until"] = 0.0
     return {"shield_id": shield_id, **state}
 
+
+def export_shield_states() -> Dict[str, Dict[str, Any]]:
+    """Returns a JSON-serializable snapshot of all shield states."""
+    return {
+        sid: {"status": st.get("status", "ACTIVE"), "paused_until": float(st.get("paused_until", 0.0))}
+        for sid, st in _SHIELD_STATES.items()
+    }
+
+
+def load_shield_states(saved: Optional[Dict[str, Any]]) -> None:
+    """Restores persisted shield states from storage on startup."""
+    if not isinstance(saved, dict):
+        return
+    now = time.time()
+    for sid, st in saved.items():
+        if not isinstance(st, dict):
+            continue
+        status = st.get("status", "ACTIVE")
+        paused_until = float(st.get("paused_until", 0.0) or 0.0)
+        if status == "PAUSED_1H" and paused_until <= now:
+            status = "ACTIVE"
+            paused_until = 0.0
+        if status in ("ACTIVE", "PAUSED_1H", "DISABLED"):
+            _SHIELD_STATES[sid] = {"status": status, "paused_until": paused_until}
+
 def get_shield_status(shield_id: str) -> Dict[str, Any]:
     """Retrieves current live status and remaining pause seconds for a shield."""
     if shield_id == "bambu_maker":

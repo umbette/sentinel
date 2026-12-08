@@ -8,8 +8,11 @@ threat hunting on recent DNS logs, and local DNS resolver health verification.
 
 import asyncio
 import base64
+from collections import defaultdict
 import datetime
+import ipaddress
 import logging
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -23,6 +26,20 @@ from src.heuristics import HeuristicsEngine
 from src.storage import StorageEngine
 
 logger = logging.getLogger("sentinel.audit")
+
+PUBLIC_DOH_BYPASS_DOMAINS: Set[str] = {
+    "dns.google",
+    "dns.google.com",
+    "cloudflare-dns.com",
+    "mozilla.cloudflare-dns.com",
+    "one.one.one.one",
+    "dns.quad9.net",
+    "dns9.quad9.net",
+    "doh.opendns.com",
+    "dns.adguard-dns.com",
+    "dns.nextdns.io",
+    "doh.cleanbrowsing.org",
+}
 
 HIGH_RISK_PORTS = [
     {
@@ -112,11 +129,23 @@ class NetworkAuditEngine:
                             "auto_clients", []
                         )
                         for c in clients:
-                            ip = c.get("ip")
+                            ip = (c.get("ip") or "").strip()
                             if not ip:
                                 continue
+                            try:
+                                parsed_ip = ipaddress.ip_address(ip)
+                                if (
+                                    parsed_ip.is_loopback
+                                    or parsed_ip.is_link_local
+                                    or parsed_ip.is_multicast
+                                    or parsed_ip.is_unspecified
+                                    or parsed_ip in ipaddress.ip_network("172.16.0.0/12")
+                                ):
+                                    continue
+                            except ValueError:
+                                continue
                             name = c.get("name", "")
-                            mac = c.get("mac", "")
+                            mac = c.get("mac", "") or self.resolver.get_mac(ip)
                             icon, cat = self.resolver.categorize_device(name or ip)
                             self.storage.upsert_device(
                                 ip=ip,
@@ -227,6 +256,10 @@ class NetworkAuditEngine:
                         entries = data.get("data", [])
                         total_queries = len(entries)
                         for entry in entries:
+                            reason = entry.get("reason", "")
+                            if reason and reason != "NotFilteredNotFound":
+                                continue
+
                             q = entry.get("question", {})
                             domain = q.get("name", "").lower().strip(".")
                             client_ip = entry.get("client", "")
@@ -289,23 +322,75 @@ class NetworkAuditEngine:
                                         "desc": f"Possibile C2 beaconing (Entropia H={entropy:.2f})",
                                     }
                                 )
+                                continue
+
+                            # 5. Public DoH Bypass attempt check (unfiltered queries to encrypted DNS endpoints)
+                            reason = entry.get("reason", "")
+                            if (
+                                reason == "NotFilteredNotFound"
+                                and domain in PUBLIC_DOH_BYPASS_DOMAINS
+                            ):
+                                flagged_queries.append(
+                                    {
+                                        "domain": domain,
+                                        "client_ip": client_ip,
+                                        "type": "DOH_BYPASS_ATTEMPT",
+                                        "severity": "WARNING",
+                                        "desc": "Tentativo di bypass DNS locale tramite resolver DoH pubblico",
+                                    }
+                                )
             except Exception as e:
                 logger.debug(f"Audit could not query AdGuard querylog: {e}")
 
-        # Also inspect candidates_log in StorageEngine for unresolved threats
-        recent_candidates = self.storage.get_recent_candidates(limit=10)
+        # Also inspect candidates_log in StorageEngine for recent unresolved threats
+        retro_hours = int(getattr(getattr(self.settings, "audit", None), "retrospective_hours", 48))
+        cutoff_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=retro_hours)
+        seen_flagged = {(q.get("domain", ""), q.get("client_ip", "")) for q in flagged_queries}
+        recent_candidates = self.storage.get_recent_candidates(limit=25)
         for cand in recent_candidates:
-            if cand.get("status") in ("PENDING", "NOTIFIED"):
-                flagged_queries.append(
-                    {
-                        "domain": cand.get("domain", ""),
-                        "client_ip": cand.get("client_ip", ""),
-                        "type": cand.get("gemini_classification") or "ANOMALY",
-                        "severity": "CRITICAL",
-                        "desc": cand.get("gemini_summary")
-                        or f"Query sospetta con entropia {cand.get('entropy_score', 0):.2f}",
-                    }
-                )
+            if cand.get("status") not in ("PENDING", "NOTIFIED"):
+                continue
+
+            domain = (cand.get("domain") or "").lower().strip(".")
+            client_ip = cand.get("client_ip", "")
+            if not domain:
+                continue
+
+            # Ignore candidates older than retrospective window
+            created_raw = cand.get("created_at") or ""
+            if created_raw:
+                try:
+                    created_dt = datetime.datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=datetime.timezone.utc)
+                    if created_dt < cutoff_dt:
+                        continue
+                except ValueError:
+                    pass
+
+            # Ignore domains now known benign, explicitly decided (ALLOW/BLOCK), or non-malware in cooldown
+            apex = self.heuristics.get_apex(domain)
+            if self.heuristics.is_benign_infrastructure(domain) or self.heuristics.is_known_benign(apex):
+                continue
+            if self.storage.match_decision(domain, client_ip):
+                continue
+            c_type = cand.get("gemini_classification") or "ANOMALY"
+            if c_type != "DGA_MALWARE" and self.storage.is_in_cooldown(domain, client_ip):
+                continue
+            if (domain, client_ip) in seen_flagged:
+                continue
+
+            seen_flagged.add((domain, client_ip))
+            flagged_queries.append(
+                {
+                    "domain": domain,
+                    "client_ip": client_ip,
+                    "type": c_type,
+                    "severity": "CRITICAL" if c_type in ("DGA_MALWARE", "C2_BOTNET", "MALICIOUS_IP_RESOLUTION") else "WARNING",
+                    "desc": cand.get("gemini_summary")
+                    or f"Query sospetta con entropia {cand.get('entropy_score', 0):.2f}",
+                }
+            )
 
         return {
             "queries_analyzed": max(total_queries, len(recent_candidates)),
@@ -329,6 +414,9 @@ class NetworkAuditEngine:
         latency_ms = 0.8
         filtering_enabled = True
         rules_count = 140
+        dnssec_enabled = None
+        recursive_upstream = False
+        ipv6_disabled = None
 
         if session:
             try:
@@ -352,6 +440,21 @@ class NetworkAuditEngine:
                         filt_data = await f_resp.json()
                         filtering_enabled = filt_data.get("enabled", True)
                         rules_count = len(filt_data.get("user_rules", []))
+
+                async with session.get(
+                    f"{base_url}/control/dns_info",
+                    headers=headers,
+                    timeout=2.5,
+                ) as d_resp:
+                    if d_resp.status == 200:
+                        dns_info = await d_resp.json()
+                        dnssec_enabled = bool(dns_info.get("dnssec_enabled", False))
+                        ipv6_disabled = bool(dns_info.get("disable_ipv6", False))
+                        upstreams = dns_info.get("upstream_dns") or []
+                        recursive_upstream = any(
+                            "127.0.0.1:5335" in str(u) or "::1" in str(u) or "unbound" in str(u).lower()
+                            for u in upstreams
+                        )
             except Exception as e:
                 logger.debug(f"Audit could not query AdGuard DNS health: {e}")
                 # If AdGuard connection fails, report degraded
@@ -363,6 +466,102 @@ class NetworkAuditEngine:
             "latency_ms": latency_ms,
             "filtering_enabled": filtering_enabled,
             "rules_count": rules_count,
+            "dnssec_enabled": dnssec_enabled,
+            "recursive_upstream": recursive_upstream,
+            "ipv6_disabled": ipv6_disabled,
+        }
+
+    def audit_l2_and_host_health(
+        self,
+        arp_path: str = "/proc/net/arp",
+        loadavg_path: str = "/proc/loadavg",
+        meminfo_path: str = "/proc/meminfo",
+    ) -> Dict[str, Any]:
+        """Inspects local Linux ARP table for gateway spoofing / silent LAN nodes and host CPU/RAM pressure."""
+        arp_devices: List[Dict[str, str]] = []
+        mac_to_ips: Dict[str, Set[str]] = defaultdict(set)
+        gateway_ip = ""
+        gateway_mac = ""
+        spoof_alerts: List[str] = []
+
+        arp_file = Path(arp_path)
+        if arp_file.is_file():
+            try:
+                for line in arp_file.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) < 6:
+                        continue
+                    ip_addr, hw_mac, dev_iface = parts[0].strip(), parts[3].strip().upper(), parts[5].strip()
+                    if dev_iface.startswith(("docker", "br-", "veth", "lo")) or hw_mac in ("", "00:00:00:00:00:00"):
+                        continue
+                    try:
+                        parsed = ipaddress.ip_address(ip_addr)
+                        if not parsed.is_private:
+                            continue
+                    except ValueError:
+                        continue
+                    arp_devices.append({"ip": ip_addr, "mac": hw_mac, "iface": dev_iface})
+                    mac_to_ips[hw_mac].add(ip_addr)
+                    if ip_addr.endswith(".1"):
+                        gateway_ip = ip_addr
+                        gateway_mac = hw_mac
+            except Exception as exc:
+                logger.debug(f"Could not read ARP table {arp_path}: {exc}")
+
+        if gateway_ip and gateway_mac:
+            prev_gw_mac = self.storage.get_checkpoint("gateway_mac_baseline")
+            if not prev_gw_mac:
+                self.storage.set_checkpoint("gateway_mac_baseline", gateway_mac)
+            elif prev_gw_mac != gateway_mac:
+                spoof_alerts.append(
+                    f"Cambio MAC rilevato sul gateway {gateway_ip}: {prev_gw_mac} -> {gateway_mac} (possibile ARP spoofing)"
+                )
+
+            for mac, ips in mac_to_ips.items():
+                if len(ips) > 1 and gateway_ip in ips:
+                    spoof_alerts.append(
+                        f"Conflitto ARP sul MAC {mac} condiviso tra gateway {gateway_ip} e {', '.join(sorted(ips - {gateway_ip}))}"
+                    )
+
+        host_metrics: Dict[str, Any] = {}
+        load_file = Path(loadavg_path)
+        if load_file.is_file():
+            try:
+                parts = load_file.read_text(encoding="utf-8", errors="ignore").split()
+                if len(parts) >= 2:
+                    host_metrics["load_1m"] = round(float(parts[0]), 2)
+                    host_metrics["load_5m"] = round(float(parts[1]), 2)
+            except Exception:
+                pass
+
+        mem_file = Path(meminfo_path)
+        if mem_file.is_file():
+            try:
+                mem_vals: Dict[str, int] = {}
+                for line in mem_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ":" in line:
+                        k, rest = line.split(":", 1)
+                        nums = rest.strip().split()
+                        if nums and nums[0].isdigit():
+                            mem_vals[k.strip()] = int(nums[0])
+                total_kb = mem_vals.get("MemTotal", 0)
+                avail_kb = mem_vals.get("MemAvailable", mem_vals.get("MemFree", 0))
+                if total_kb > 0:
+                    used_pct = round(((total_kb - avail_kb) / total_kb) * 100.0, 1)
+                    host_metrics["mem_total_mb"] = round(total_kb / 1024)
+                    host_metrics["mem_available_mb"] = round(avail_kb / 1024)
+                    host_metrics["mem_used_pct"] = used_pct
+            except Exception:
+                pass
+
+        return {
+            "l2_arp": {
+                "arp_devices": len(arp_devices),
+                "gateway_ip": gateway_ip,
+                "gateway_mac": gateway_mac,
+                "spoof_alerts": spoof_alerts,
+            },
+            "host_metrics": host_metrics,
         }
 
     async def run_audit(
@@ -390,6 +589,11 @@ class NetworkAuditEngine:
         # Step 4: DNS Resolver Health & Integrity Test
         dns_audit = await self.audit_dns_health(session)
 
+        # Step 4.5: Layer-2 ARP Spoofing & Host Resource Telemetry
+        l2_host = self.audit_l2_and_host_health()
+        l2_arp = l2_host.get("l2_arp", {})
+        host_metrics = l2_host.get("host_metrics", {})
+
         # Step 5: Compute Network Health Score (0 - 100)
         score = 100
 
@@ -414,6 +618,10 @@ class NetworkAuditEngine:
 
         # - DNS unhealthy or filtering disabled: -25
         if not dns_audit["dns_healthy"] or not dns_audit["filtering_enabled"]:
+            score -= 25
+
+        # - ARP spoofing detected on gateway: -25
+        if l2_arp.get("spoof_alerts"):
             score -= 25
 
         score = max(0, min(100, score))
@@ -468,6 +676,27 @@ class NetworkAuditEngine:
                 "🚨 Il resolver DNS locale non risponde regolarmente: verificare lo stato del demone AdGuard Home."
             )
 
+        if dns_audit.get("dnssec_enabled") is False:
+            recommendations.append(
+                "🔐 DNSSEC disabilitato su AdGuard Home: consigliato attivarlo per proteggere le risposte DNS da spoofing."
+            )
+
+        doh_bypasses = [
+            q for q in threat_audit.get("flagged_queries", []) if q.get("type") == "DOH_BYPASS_ATTEMPT"
+        ]
+        if doh_bypasses:
+            recommendations.append(
+                f"🛡️ Rilevati {len(doh_bypasses)} tentativi di bypass via DoH pubblico ({doh_bypasses[0]['domain']}): consigliato bloccare la lista HaGeZi Encrypted DNS e la porta 53 in uscita sul router."
+            )
+
+        for arp_msg in l2_arp.get("spoof_alerts", []):
+            recommendations.append(f"🚨 Layer-2 ARP: {arp_msg}")
+
+        if host_metrics.get("mem_used_pct", 0) >= 92.0 or host_metrics.get("load_1m", 0) >= 8.0:
+            recommendations.append(
+                f"⚠️ Sovraccarico risorse host rilevato (Load {host_metrics.get('load_1m')}, RAM {host_metrics.get('mem_used_pct')}%)."
+            )
+
         if not recommendations:
             recommendations.append(
                 "✅ Nessuna vulnerabilità, porta critica aperta o tentativo di esfiltrazione dati rilevato. Tutti i 15 scudi operano a piena efficienza."
@@ -483,6 +712,8 @@ class NetworkAuditEngine:
             "vulnerabilities_audit": vuln_audit,
             "threats_audit": threat_audit,
             "dns_audit": dns_audit,
+            "l2_arp": l2_arp,
+            "host_metrics": host_metrics,
             "recommendations": recommendations,
         }
 
@@ -497,3 +728,120 @@ class NetworkAuditEngine:
         )
 
         return report
+
+
+class SecurityAuditWorker:
+    """
+    Scheduled background security audit agent.
+    Periodically executes NetworkAuditEngine.run_audit(), stores the report,
+    and notifies Home Assistant only when security degrades or critical issues appear.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        storage: StorageEngine,
+        audit_engine: NetworkAuditEngine,
+        dispatcher: Any,
+    ):
+        self.settings = settings
+        self.storage = storage
+        self.audit_engine = audit_engine
+        self.dispatcher = dispatcher
+        self._running = False
+        self.runs_count = 0
+        self.last_run_at: Optional[str] = None
+        self.last_health_score: Optional[int] = None
+
+    async def run_once(self) -> Dict[str, Any]:
+        """Executes a single scheduled security audit cycle and sends deduplicated alerts if needed."""
+        session = await self.dispatcher.get_session()
+        check_ports = bool(getattr(self.settings.audit, "check_ports", True))
+        report = await self.audit_engine.run_audit(session=session, check_ports=check_ports)
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        score = int(report.get("health_score", 0))
+        self.runs_count += 1
+        self.last_run_at = now_iso
+        self.last_health_score = score
+        self.storage.set_checkpoint("last_audit_run", now_iso)
+
+        vuln_audit = report.get("vulnerabilities_audit", {})
+        exposures = vuln_audit.get("exposures", [])
+        crit_ports = sum(1 for e in exposures if e.get("severity") == "CRITICAL")
+        threat_audit = report.get("threats_audit", {})
+        threats_found = int(threat_audit.get("threats_found", 0))
+        dns_audit = report.get("dns_audit", {})
+        dns_ok = bool(dns_audit.get("dns_healthy", True)) and bool(dns_audit.get("filtering_enabled", True))
+
+        threshold = int(getattr(self.settings.audit, "alert_score_threshold", 75))
+        cooldown_sec = int(getattr(self.settings.audit, "alert_cooldown_sec", 21600))
+
+        should_alert = (score < threshold) or (crit_ports > 0) or (not dns_ok)
+        logger.info(
+            f"Scheduled Security Audit complete: score={score}/100 ({report.get('status_badge')}), "
+            f"open_ports={vuln_audit.get('open_ports_count', 0)}, threats={threats_found}, dns_ok={dns_ok}"
+        )
+
+        if should_alert:
+            status_badge = report.get("status_badge", "WARNING")
+            cooldown_key = f"audit_alert:{status_badge}:{crit_ports}:{threats_found}:{int(dns_ok)}"
+            if not self.storage.is_in_cooldown(cooldown_key, "GLOBAL"):
+                recs = report.get("recommendations") or []
+                top_rec = recs[0] if recs else "Verificare la console Sentinel."
+                title = f"🛡️ Sentinel Audit: Score {score}/100 ({status_badge})"
+                msg = (
+                    f"{top_rec}\n\n"
+                    f"• Porte critiche: {crit_ports}\n"
+                    f"• Minacce DNS recenti: {threats_found}\n"
+                    f"• DNS sano: {'Sì' if dns_ok else 'No'}"
+                )
+                md = (
+                    f"### 🛡️ Audit Periodico di Sicurezza Sentinel\n\n"
+                    f"* **Health Score:** `{score}/100` (`{status_badge}`)\n"
+                    f"* **Porte Critiche Aperte:** `{crit_ports}`\n"
+                    f"* **Minacce / Anomalie DNS:** `{threats_found}`\n"
+                    f"* **Resolver DNS & Filtri:** `{'Attivi' if dns_ok else 'Degradati'}`\n\n"
+                    f"**Azione consigliata:** {top_rec}"
+                )
+                sent = await self.dispatcher.send_security_alert(
+                    title=title,
+                    message=msg,
+                    markdown_message=md,
+                    tag="sentinel-security-audit",
+                    notification_id="sentinel_security_audit",
+                )
+                if sent:
+                    self.storage.set_cooldown(
+                        cooldown_key,
+                        "GLOBAL",
+                        duration_seconds=cooldown_sec,
+                        reason="SCHEDULED_AUDIT_ALERT",
+                    )
+
+        return report
+
+    async def run(self):
+        self._running = True
+        interval = max(60, int(getattr(self.settings.audit, "interval_sec", 21600)))
+        startup_delay = max(0, int(getattr(self.settings.audit, "startup_delay_sec", 45)))
+        logger.info(f"Starting SecurityAuditWorker (interval={interval}s, startup_delay={startup_delay}s)...")
+
+        if startup_delay > 0:
+            try:
+                await asyncio.sleep(startup_delay)
+            except asyncio.CancelledError:
+                return
+
+        while self._running:
+            try:
+                await self.run_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in SecurityAuditWorker cycle: {e}")
+
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                break
