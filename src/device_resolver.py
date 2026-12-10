@@ -79,6 +79,28 @@ DEVICE_KEYWORDS = [
     (["printer", "epson", "ecotank", "hp", "smarttank", "smart-tank", "canon", "megatank", "pixma", "maxify", "brother", "lexmark", "xerox", "ricoh", "kyocera", "pantum"], "🖨️", "PRINTER"),
 ]
 
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_PHONE_MODEL_KEYWORDS = ("galaxy", "iphone", "xperia", "pixel", "redmi")
+# Short keywords that are legitimately glued to other words in hostnames ("AppleTV", "GarageCam", "UmbertoPC")
+_SUFFIX_OK_SHORT_KEYWORDS = {"tv", "cam", "pc"}
+
+
+def _keyword_matches(kw: str, lower: str, tokens: list) -> bool:
+    """
+    Long keywords match as substrings. Keywords of 3 chars or less must match a whole token
+    (optionally followed by digits, e.g. "ps5"/"lg32"), otherwise "hp" would match "iphone",
+    "lg" "bulgaria" and "hon" "python".
+    """
+    if len(kw) > 3:
+        return kw in lower
+    for tok in tokens:
+        if tok == kw or (tok.startswith(kw) and tok[len(kw):].isdigit()):
+            return True
+        if kw in _SUFFIX_OK_SHORT_KEYWORDS and tok.endswith(kw) and len(tok) > len(kw) + 2:
+            return True
+    return False
+
+
 @dataclass
 class DeviceInfo:
     ip: str
@@ -123,9 +145,15 @@ class DeviceResolver:
 
     def categorize_device(self, name_or_hostname: str) -> Tuple[str, str]:
         """Categorizes a device based on its name and returns (icon, device_type)."""
-        lower = name_or_hostname.lower()
+        lower = (name_or_hostname or "").lower()
+        tokens = [t for t in _TOKEN_SPLIT_RE.split(lower) if t]
         for keywords, icon, dev_type in DEVICE_KEYWORDS:
-            if any(kw in lower for kw in keywords):
+            if any(_keyword_matches(kw, lower, tokens) for kw in keywords):
+                # Brand words shared by TVs and phones ("samsung", "sony"): a phone model name wins
+                if dev_type == "SMART_TV" and "tv" not in tokens and any(
+                    _keyword_matches(kw, lower, tokens) for kw in _PHONE_MODEL_KEYWORDS
+                ):
+                    return "📱", "MOBILE"
                 return icon, dev_type
         return "🔌", "DEVICE"
 
@@ -172,11 +200,14 @@ class DeviceResolver:
                         if mac and ip and ip not in mac_mapping:
                             mac_mapping[ip] = mac
 
+                    changed = mapping != self._adguard_clients
                     self._adguard_clients = mapping
                     self._adguard_static_ips = static_ips
                     self._adguard_macs = mac_mapping
                     self._last_adguard_fetch = now
-                    logger.info(f"Loaded {len(self._adguard_clients)} client device labels from AdGuard Home.")
+                    # Refreshed every TTL: only log at INFO when the label set actually changes
+                    log = logger.info if changed else logger.debug
+                    log(f"Loaded {len(self._adguard_clients)} client device labels from AdGuard Home.")
                 else:
                     logger.warning(f"AdGuard /control/clients returned HTTP {resp.status}")
         except Exception as e:

@@ -81,6 +81,60 @@ _SENSITIVE_AUTH_PATHS = (
 )
 
 
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:[.,](\d+))?\s?(Z|[+-]\d{2}:?\d{2})?"
+)
+_SYSLOG_TS_RE = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}:\d{2}:\d{2})")
+_MONTHS = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), start=1
+)}
+
+
+def parse_log_timestamp(line: str, now: Optional[float] = None) -> Optional[float]:
+    """
+    Extracts the event time (epoch seconds) from a log line: ISO-8601 (rsyslog high precision,
+    Home Assistant, Fail2ban) or classic syslog ``Mon DD HH:MM:SS``. Naive times are local time.
+    Returns None when the line carries no recognizable timestamp.
+    """
+    text = (line or "").lstrip()
+    m = _ISO_TS_RE.match(text)
+    if m:
+        date_s, time_s, frac, tz = m.groups()
+        iso = f"{date_s}T{time_s}"
+        if frac:
+            iso += "." + frac[:6]
+        if tz:
+            iso += "+00:00" if tz == "Z" else (tz if ":" in tz else f"{tz[:3]}:{tz[3:]}")
+        try:
+            return datetime.datetime.fromisoformat(iso).timestamp()
+        except ValueError:
+            return None
+    m = _SYSLOG_TS_RE.match(text)
+    if m and m.group(1) in _MONTHS:
+        ref = datetime.datetime.fromtimestamp(now if now is not None else time.time())
+        try:
+            hh, mm, ss = (int(x) for x in m.group(3).split(":"))
+            dt = ref.replace(month=_MONTHS[m.group(1)], day=int(m.group(2)), hour=hh, minute=mm, second=ss, microsecond=0)
+        except ValueError:
+            return None
+        if dt > ref + datetime.timedelta(days=1):  # December lines read in January
+            dt = dt.replace(year=dt.year - 1)
+        return dt.timestamp()
+    return None
+
+
+def _event_time(line: str, now: float) -> float:
+    """Event time used for sliding windows: the log's own timestamp, never in the future, else ``now``.
+
+    Using the read time instead would make a backlog (e.g. hours of sparse failures read after a
+    restart or a slow poll) look like a burst inside a single window and trigger false alerts.
+    """
+    ts = parse_log_timestamp(line, now)
+    if ts is None or ts > now + 300:
+        return now
+    return ts
+
+
 def is_external_ip(raw_ip: str) -> bool:
     """Returns True if raw_ip is a routable global Internet IP (excludes RFC1918, loopback, CGNAT, link-local)."""
     try:
@@ -372,11 +426,12 @@ class AccessLogAgent:
             if "CRON[" in line:
                 continue
 
+            ts = _event_time(line, now)
             m_fail = _RE_SSH_FAILED.search(line) or _RE_SSH_INVALID_USER.search(line) or _RE_SSH_TOO_MANY.search(line)
             if m_fail:
                 user, ip = m_fail.group(1), m_fail.group(2)
-                self._ssh_failures[ip].append((now, user))
-                recent = [it for it in self._ssh_failures[ip] if it[0] >= now - cfg.window_sec]
+                self._ssh_failures[ip].append((ts, user))
+                recent = [it for it in self._ssh_failures[ip] if ts - cfg.window_sec <= it[0] <= ts]
                 self._ssh_failures[ip] = recent
                 if len(recent) >= cfg.ssh_fail_threshold:
                     users = ", ".join(sorted({u for _, u in recent})[:4])
@@ -431,8 +486,8 @@ class AccessLogAgent:
             if m_pam and "sshd" not in line and "sudo" not in line:
                 ip = (m_pam.group(1) or "").strip() or "127.0.0.1"
                 user = (m_pam.group(2) or "").strip()
-                self._ssh_failures[ip].append((now, user or "pam"))
-                recent = [it for it in self._ssh_failures[ip] if it[0] >= now - cfg.window_sec]
+                self._ssh_failures[ip].append((ts, user or "pam"))
+                recent = [it for it in self._ssh_failures[ip] if ts - cfg.window_sec <= it[0] <= ts]
                 self._ssh_failures[ip] = recent
                 if len(recent) >= cfg.ssh_fail_threshold:
                     if await self._emit_incident(
@@ -475,8 +530,9 @@ class AccessLogAgent:
             if not m_ha:
                 continue
             ip = m_ha.group(1)
-            self._ha_failures[ip].append(now)
-            recent = [ts for ts in self._ha_failures[ip] if ts >= now - cfg.window_sec]
+            ev_ts = _event_time(line, now)
+            self._ha_failures[ip].append(ev_ts)
+            recent = [ts for ts in self._ha_failures[ip] if ev_ts - cfg.window_sec <= ts <= ev_ts]
             self._ha_failures[ip] = recent
             if len(recent) >= cfg.ha_fail_threshold:
                 sev = "CRITICAL" if is_external_ip(ip) else "WARNING"
@@ -503,8 +559,9 @@ class AccessLogAgent:
             if is_multicast_or_noise_traffic(src_ip, dst_ip, proto):
                 continue
             dpt = int(dpt_s) if dpt_s else 0
-            self._ufw_hits[src_ip].append((now, dpt))
-            recent = [(ts, p) for ts, p in self._ufw_hits[src_ip] if ts >= now - cfg.window_sec]
+            ev_ts = _event_time(line, now)
+            self._ufw_hits[src_ip].append((ev_ts, dpt))
+            recent = [(ts, p) for ts, p in self._ufw_hits[src_ip] if ev_ts - cfg.window_sec <= ts <= ev_ts]
             self._ufw_hits[src_ip] = recent
 
             distinct_ports = {p for _, p in recent if p > 0}
@@ -539,7 +596,17 @@ class AccessLogAgent:
             except Exception:
                 continue
 
-            status = int(rec.get("status") or 0)
+            try:
+                status = int(rec.get("status") or 0)
+            except (TypeError, ValueError):
+                continue
+            ev_ts = now
+            try:
+                rec_ts = float(rec.get("ts")) if rec.get("ts") is not None else None
+                if rec_ts is not None and rec_ts <= now + 300:
+                    ev_ts = rec_ts
+            except (TypeError, ValueError):
+                pass
             req = rec.get("request") or {}
             raw_ip = str(req.get("client_ip") or req.get("remote_ip") or "").strip()
             if not raw_ip:
@@ -560,8 +627,8 @@ class AccessLogAgent:
                 status == 400 and any(p in uri_lower for p in _SENSITIVE_AUTH_PATHS)
             )
             if is_auth_err:
-                self._http_auth_failures[ip].append((now, host))
-                recent = [it for it in self._http_auth_failures[ip] if it[0] >= now - cfg.window_sec]
+                self._http_auth_failures[ip].append((ev_ts, host))
+                recent = [it for it in self._http_auth_failures[ip] if ev_ts - cfg.window_sec <= it[0] <= ev_ts]
                 self._http_auth_failures[ip] = recent
                 if len(recent) >= cfg.http_auth_fail_threshold:
                     hosts = ", ".join(sorted({h for _, h in recent})[:3])
@@ -580,8 +647,8 @@ class AccessLogAgent:
 
             if status in (400, 404):
                 is_exploit_probe = any(tok in uri_lower for tok in _HTTP_PROBE_TOKENS)
-                self._http_scan_hits[ip].append((now, uri_lower))
-                recent_scans = [it for it in self._http_scan_hits[ip] if it[0] >= now - cfg.window_sec]
+                self._http_scan_hits[ip].append((ev_ts, uri_lower))
+                recent_scans = [it for it in self._http_scan_hits[ip] if ev_ts - cfg.window_sec <= it[0] <= ev_ts]
                 self._http_scan_hits[ip] = recent_scans
                 distinct_uris = {u for _, u in recent_scans}
                 probe_count = sum(1 for _, u in recent_scans if any(tok in u for tok in _HTTP_PROBE_TOKENS))

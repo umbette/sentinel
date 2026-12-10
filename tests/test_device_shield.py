@@ -1,4 +1,3 @@
-import pytest
 from src.device_shield import (
     evaluate_nintendo_telemetry,
     evaluate_vacuum_telemetry,
@@ -12,8 +11,7 @@ from src.device_shield import (
     evaluate_badbox_malware,
     evaluate_public_venue_shield,
     is_essential_companion_domain,
-    evaluate_device_shield,
-    DeviceShieldMatch
+    evaluate_device_shield
 )
 
 def test_gaming_console_telemetry():
@@ -35,7 +33,7 @@ def test_gaming_console_telemetry():
 
 
 def test_shield_toggle_and_snooze():
-    from src.device_shield import set_shield_status, is_shield_active, get_shield_status
+    from src.device_shield import set_shield_status, is_shield_active
 
     # 1. Set to PAUSED_1H
     res = set_shield_status("console_telemetry", "PAUSED_1H")

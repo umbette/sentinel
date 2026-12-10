@@ -5,14 +5,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from scripts.build_filter import validate_and_compile, OUTPUT_FILE
+from scripts.build_filter import validate_and_compile
 
 
-def test_filter_compilation_and_guardrails():
-    validate_and_compile()
-    
-    assert OUTPUT_FILE.exists()
-    content = OUTPUT_FILE.read_text(encoding="utf-8")
+def test_filter_compilation_and_guardrails(tmp_path):
+    # Compile the real sources into a temp file: the test must never rewrite the tracked filter
+    out_file = tmp_path / "threat_blacklist.txt"
+    validate_and_compile(output_path=out_file)
+
+    assert out_file.exists()
+    content = out_file.read_text(encoding="utf-8")
     
     assert "||google.com^" not in content
     assert "||apple.com^" not in content
@@ -227,7 +229,6 @@ def test_partial_feed_failure_preserves_offline_feed_iocs(tmp_path):
     db = ThreatStateDB(db_path=db_path)
 
     past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    now_str = datetime.now(timezone.utc).isoformat()
 
     # Ingest candidates normally to populate mined_iocs and domain_sources
     db.insert_or_update_iocs([

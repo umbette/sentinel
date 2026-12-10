@@ -1,6 +1,4 @@
 import pytest
-import time
-from aiohttp import web
 from src.crypto_shield import (
     evaluate_crypto_financial_threat,
     activate_sterile_chamber,
@@ -8,15 +6,11 @@ from src.crypto_shield import (
     get_sterile_chamber_status,
     is_client_in_sterile_chamber,
     evaluate_sterile_chamber_domain,
-    sterile_chamber_manager,
-    DEFAULT_ESSENTIAL_TRANSACTION_INFRASTRUCTURE,
     reset_to_defaults
 )
 from src.dashboard import SentinelDashboard
 from src.config import Settings
 from src.storage import StorageEngine
-import tempfile
-import os
 
 def test_essential_transaction_infrastructure_never_blocked():
     reset_to_defaults()
@@ -169,7 +163,7 @@ class TestDashboardSterileRoom(AioHTTPTestCase):
 @pytest.mark.asyncio
 async def test_ingestion_enforces_active_sterile_chamber(tmp_path):
     """IngestionWorker must actively block and dispatch AdGuard rules for unauthorized queries during Stanza Sterile."""
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from src.ingestion import IngestionWorker
     from src.heuristics import HeuristicsEngine
     from src.gemini_client import GeminiClassifier
@@ -197,5 +191,9 @@ async def test_ingestion_enforces_active_sterile_chamber(tmp_path):
         dispatcher.inject_adguard_rule.assert_awaited_once_with(f"||criteo.com^$client={client_ip}")
         dispatcher.send_mobile_alert.assert_awaited_once()
         assert dispatcher.send_mobile_alert.call_args.kwargs["classification"] == "STERILE_CHAMBER_BLOCK"
+        # The temporary rule is tracked so it can be lifted when the chamber ends
+        from src.crypto_shield import sterile_chamber_manager
+        assert sterile_chamber_manager.pop_injected_rules(client_ip) == [f"||criteo.com^$client={client_ip}"]
     finally:
         deactivate_sterile_chamber(client_ip)
+        await dispatcher.close()

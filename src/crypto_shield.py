@@ -445,6 +445,19 @@ class SterileChamberManager:
     """
     def __init__(self):
         self._active_sessions: Dict[str, Dict[str, Any]] = {}
+        # AdGuard rules injected while a chamber was active, so they can be lifted afterwards
+        self._injected_rules: Dict[str, set] = {}
+
+    def record_injected_rule(self, client_ip: str, rule: str) -> None:
+        self._injected_rules.setdefault((client_ip or "").strip(), set()).add(rule)
+
+    def pop_injected_rules(self, client_ip: str) -> List[str]:
+        return sorted(self._injected_rules.pop((client_ip or "").strip(), set()))
+
+    def collect_expired_rules(self) -> Dict[str, List[str]]:
+        """Returns (and forgets) the rules of every client whose chamber is no longer active."""
+        expired = [ip for ip in list(self._injected_rules) if not self.is_active(ip)]
+        return {ip: self.pop_injected_rules(ip) for ip in expired}
 
     def activate(self, client_ip: str, duration_minutes: int = 30, reason: str = "Hardware Wallet Setup") -> Dict[str, Any]:
         ip = (client_ip or "").strip()

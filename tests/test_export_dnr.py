@@ -1,7 +1,5 @@
 import json
-import pytest
-from pathlib import Path
-from scripts.export_dnr import compile_dnr_ruleset, compile_pricing_tracker_ruleset, MAX_STATIC_RULES
+from scripts.export_dnr import compile_dnr_ruleset, compile_pricing_tracker_ruleset
 from scripts.proactive_miner import ThreatStateDB
 from src.dynamic_pricing import DYNAMIC_PRICING_NETWORKS
 

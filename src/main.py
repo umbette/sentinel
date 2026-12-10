@@ -25,6 +25,31 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sentinel.main")
 
+RESTART_BACKOFF_MAX_SEC = 300
+
+
+async def supervise(name: str, factory, stop_event: asyncio.Event) -> None:
+    """
+    Runs a long-lived worker coroutine and restarts it with exponential backoff if it ever
+    escapes with an exception. Without this a crashed task would die silently while the
+    daemon keeps reporting itself as healthy.
+    """
+    backoff = 5
+    while not stop_event.is_set():
+        try:
+            await factory()
+            if stop_event.is_set():
+                return  # normal shutdown: workers swallow CancelledError and return
+            logger.warning(f"Background task {name} returned unexpectedly; restarting in {backoff}s.")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if stop_event.is_set():
+                return
+            logger.exception(f"Background task {name} crashed; restarting in {backoff}s.")
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, RESTART_BACKOFF_MAX_SEC)
+
 
 async def main():
     logger.info("Starting Sentinel Core Daemon...")
@@ -70,6 +95,7 @@ async def main():
         audit_worker=audit_worker,
         access_agent=access_agent,
         gemini=gemini,
+        adguard_rules=dispatcher.adguard_rules,
     ) if settings.dashboard.enabled else None
     if dashboard:
         await dashboard.start()
@@ -84,14 +110,18 @@ async def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
 
-    tasks = [
-        asyncio.create_task(ingestion.run(), name="IngestionTask"),
-        asyncio.create_task(dispatcher.listen_ha_websocket(), name="WebSocketTask"),
-    ]
+    # Repair rules written by older versions with an inline "# sentinel" comment (ignored by AdGuard)
+    try:
+        await dispatcher.adguard_rules.migrate_legacy()
+    except Exception as exc:
+        logger.warning(f"Could not check AdGuard rules for legacy Sentinel tags: {exc}")
+
+    workers = [("IngestionTask", ingestion.run), ("WebSocketTask", dispatcher.listen_ha_websocket)]
     if audit_worker:
-        tasks.append(asyncio.create_task(audit_worker.run(), name="SecurityAuditTask"))
+        workers.append(("SecurityAuditTask", audit_worker.run))
     if access_agent:
-        tasks.append(asyncio.create_task(access_agent.run(), name="AccessLogAgentTask"))
+        workers.append(("AccessLogAgentTask", access_agent.run))
+    tasks = [asyncio.create_task(supervise(name, factory, stop_event), name=name) for name, factory in workers]
 
     logger.info("Sentinel Core initialized and active.")
     await stop_event.wait()

@@ -1,4 +1,4 @@
-from src.heuristics import calculate_shannon_entropy, HeuristicsEngine
+from src.heuristics import calculate_shannon_entropy
 
 def test_shannon_entropy():
     low = calculate_shannon_entropy("google")

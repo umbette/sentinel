@@ -1,4 +1,3 @@
-import pytest
 from src.dynamic_pricing import evaluate_dynamic_pricing_tracker
 
 def test_dynamic_pricing_airline_and_hotel_trackers():

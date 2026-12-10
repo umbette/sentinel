@@ -2,7 +2,10 @@ import asyncio
 import ipaddress
 import logging
 import datetime
-from typing import Optional, List, Dict, Any
+import re
+import time
+import urllib.parse
+from typing import Optional, List, Dict, Any, Tuple
 import aiohttp
 from src.config import Settings
 from src.storage import StorageEngine
@@ -10,11 +13,48 @@ from src.heuristics import HeuristicsEngine
 from src.gemini_client import GeminiClassifier
 from src.dispatcher import Dispatcher
 from src.dynamic_pricing import evaluate_dynamic_pricing_tracker
-from src.crypto_shield import ESSENTIAL_TRANSACTION_INFRASTRUCTURE, evaluate_crypto_financial_threat, evaluate_sterile_chamber_domain
+from src.crypto_shield import (
+    ESSENTIAL_TRANSACTION_INFRASTRUCTURE,
+    evaluate_crypto_financial_threat,
+    evaluate_sterile_chamber_domain,
+    sterile_chamber_manager,
+)
+from src.adguard_rules import is_valid_hostname, quarantine_rule
 from src.device_shield import evaluate_device_shield, is_shield_active
 from src.ip_intel import ThreatIPIndex, extract_answer_ips
 
 logger = logging.getLogger("sentinel.ingestion")
+
+_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(\.\d+)?(.*)$")
+# Upper bound of extra querylog pages fetched per poll when traffic outpaces batch_limit
+MAX_QUERYLOG_PAGES = 5
+# Re-run the device upsert for a client at most this often (each upsert is a SQLite write)
+DEVICE_REFRESH_SEC = 60.0
+# Shield / IoC alerts for the same (domain, client) are pushed at most once per this period
+SHIELD_ALERT_COOLDOWN_SEC = 24 * 3600
+NOTIFIED_CACHE_TTL_SEC = 3600.0
+HISTORY_PRUNE_INTERVAL_SEC = 24 * 3600
+
+
+def parse_querylog_time(value: Any) -> Optional[datetime.datetime]:
+    """
+    Parses AdGuard RFC3339 timestamps (nanosecond precision, local UTC offset) into aware datetimes.
+    Plain string comparison is wrong across DST changes and when the checkpoint was written in UTC.
+    """
+    if not value:
+        return None
+    m = _TS_RE.match(str(value).strip().replace("Z", "+00:00"))
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    frac = (frac or "")[:7]  # '.' + at most 6 digits (microseconds)
+    try:
+        dt = datetime.datetime.fromisoformat(f"{base}{frac}{tz}")
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
 
 class IngestionWorker:
     def __init__(self, settings: Settings, storage: StorageEngine, 
@@ -35,6 +75,9 @@ class IngestionWorker:
         self._inflight_domains: set[str] = set()
         # Anti-DGA-flood fuse: client_ip -> list of (timestamp, domain)
         self._dga_flood_buckets: Dict[str, List[tuple]] = {}
+        # client_ip -> (monotonic ts of last upsert, device record)
+        self._device_seen: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._last_history_prune = 0.0
 
     async def _triage_worker(self, worker_id: int):
         """Asynchronous worker evaluating flagged DNS anomalies via Gemini without blocking AdGuard polling."""
@@ -85,21 +128,14 @@ class IngestionWorker:
                 try:
                     session = await self.dispatcher.get_session()
                     # Query the latest entries from AdGuard querylog (forward ingestion)
-                    url = f"{base_url}/control/querylog?limit={batch_limit}"
-                    async with session.get(url, auth=auth, timeout=10.0) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            entries = data.get("data") or []
-                            await self._process_entries(entries)
-                        else:
-                            logger.warning(f"AdGuard querylog returned HTTP {resp.status}")
+                    entries = await self._fetch_new_querylog_entries(session, auth, base_url, batch_limit)
+                    if entries is not None:
+                        await self._process_entries(entries)
 
                     # Periodic maintenance every 10 minutes
                     now = datetime.datetime.now(datetime.timezone.utc)
                     if (now - last_cleanup).total_seconds() > self.settings.heuristics.cleanup_interval_sec:
-                        self.heuristics.cleanup_stale_buckets()
-                        pruned = self.storage.cleanup_expired_decisions()
-                        logger.info(f"Periodic maintenance executed. Pruned {pruned} expired snooze decisions.")
+                        await self._run_maintenance()
                         last_cleanup = now
 
                 except asyncio.CancelledError:
@@ -115,26 +151,114 @@ class IngestionWorker:
                 await asyncio.gather(*self._triage_workers, return_exceptions=True)
             self._triage_workers = []
 
+    async def _fetch_new_querylog_entries(
+        self, session: aiohttp.ClientSession, auth: aiohttp.BasicAuth, base_url: str, batch_limit: int
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        Fetches querylog entries newer than the checkpoint. When a full page is still newer than the
+        checkpoint (traffic burst > batch_limit per poll), older pages are followed via ``older_than``
+        so bursts are not silently dropped. Returns None on HTTP failure.
+        """
+        checkpoint_dt = parse_querylog_time(self.storage.get_checkpoint("last_query_time"))
+        collected: List[Dict[str, Any]] = []
+        older_than = ""
+        for _page in range(MAX_QUERYLOG_PAGES):
+            url = f"{base_url}/control/querylog?limit={batch_limit}"
+            if older_than:
+                # RFC3339 offsets contain '+', which would decode to a space if left unencoded
+                url += f"&older_than={urllib.parse.quote(older_than, safe=':')}"
+            async with session.get(url, auth=auth, timeout=10.0) as resp:
+                if resp.status != 200:
+                    logger.warning(f"AdGuard querylog returned HTTP {resp.status}")
+                    return collected or None
+                data = await resp.json()
+            page = data.get("data") or []
+            collected.extend(page)
+            if len(page) < batch_limit or checkpoint_dt is None:
+                break
+            oldest = data.get("oldest") or page[-1].get("time") or ""
+            oldest_dt = parse_querylog_time(oldest)
+            if not oldest or oldest_dt is None or oldest_dt <= checkpoint_dt:
+                break
+            older_than = oldest
+        else:
+            logger.warning(
+                f"Querylog backlog exceeds {MAX_QUERYLOG_PAGES * batch_limit} entries per poll; oldest entries skipped."
+            )
+        return collected
+
+    async def _run_maintenance(self) -> None:
+        """Periodic housekeeping: rate buckets, expired decisions, in-memory caches, stale sterile rules, history."""
+        self.heuristics.cleanup_stale_buckets()
+        pruned = self.storage.cleanup_expired_decisions()
+        pruned_cd = self.storage.cleanup_expired_cooldowns()
+        if pruned or pruned_cd:
+            logger.info(f"Periodic maintenance: pruned {pruned} expired decisions and {pruned_cd} expired cooldowns.")
+
+        now_ts = time.time()
+        self._notified_cache = {
+            k: ts for k, ts in self._notified_cache.items() if (now_ts - ts) < NOTIFIED_CACHE_TTL_SEC
+        }
+        self._dga_flood_buckets = {
+            ip: [(ts, d) for ts, d in bucket if (now_ts - ts) <= 60.0]
+            for ip, bucket in self._dga_flood_buckets.items()
+            if any((now_ts - ts) <= 60.0 for ts, _ in bucket)
+        }
+        mono = time.monotonic()
+        self._device_seen = {
+            ip: v for ip, v in self._device_seen.items() if (mono - v[0]) < DEVICE_REFRESH_SEC
+        }
+
+        # Lift per-domain blackhole rules of Sterile Chamber sessions that expired on their own
+        for client_ip, rules in sterile_chamber_manager.collect_expired_rules().items():
+            for rule in rules:
+                await self.dispatcher.remove_adguard_rule(rule)
+            if rules:
+                logger.info(f"Sterile Chamber expired for {client_ip}: lifted {len(rules)} temporary block rules.")
+
+        if (now_ts - self._last_history_prune) >= HISTORY_PRUNE_INTERVAL_SEC:
+            self._last_history_prune = now_ts
+            retention = int(getattr(self.settings.storage, "retention_days", 90))
+            removed = self.storage.prune_history(retention)
+            if removed:
+                logger.info(f"History retention ({retention}d): pruned {removed}")
+
+    def _shield_alert_allowed(self, domain: str, client_ip: str, kind: str) -> bool:
+        """Persistent (restart-proof) 24h throttle for shield / IoC push alerts on the same domain+client."""
+        key = f"shield_alert:{kind}:{domain}"
+        if self.storage.is_in_cooldown(key, client_ip):
+            return False
+        self.storage.set_cooldown(key, client_ip, duration_seconds=SHIELD_ALERT_COOLDOWN_SEC, reason=kind)
+        return True
+
     async def _process_entries(self, entries: List[Dict[str, Any]]):
         if not entries:
             return
 
         current_checkpoint = self.storage.get_checkpoint("last_query_time")
+        checkpoint_dt = parse_querylog_time(current_checkpoint)
         newest_timestamp = current_checkpoint
+        newest_dt = checkpoint_dt
 
-        # Sort entries chronologically (oldest to newest)
+        # Keep only entries newer than the checkpoint, sorted chronologically (oldest to newest)
         valid_entries = []
+        seen_keys = set()
         for e in entries:
-            t = e.get("time")
-            if t and (not current_checkpoint or t > current_checkpoint):
-                valid_entries.append(e)
+            t_dt = parse_querylog_time(e.get("time"))
+            if t_dt is None or (checkpoint_dt is not None and t_dt <= checkpoint_dt):
+                continue
+            dedupe_key = (e.get("time"), e.get("client"), (e.get("question") or {}).get("name"))
+            if dedupe_key in seen_keys:  # overlapping pages
+                continue
+            seen_keys.add(dedupe_key)
+            valid_entries.append((t_dt, e))
 
-        valid_entries.sort(key=lambda x: x.get("time", ""))
+        valid_entries.sort(key=lambda x: x[0])
 
-        for entry in valid_entries:
-            t = entry.get("time")
-            if t and (not newest_timestamp or t > newest_timestamp):
-                newest_timestamp = t
+        for t_dt, entry in valid_entries:
+            if newest_dt is None or t_dt > newest_dt:
+                newest_dt = t_dt
+                newest_timestamp = entry.get("time")
 
             # Only inspect queries that weren't already blocked by static lists
             reason = entry.get("reason", "")
@@ -146,6 +270,10 @@ class IngestionWorker:
             client_ip = entry.get("client", "")
 
             if not domain or not client_ip:
+                continue
+            # Raw query names are attacker-controlled bytes: only well-formed hostnames are analysed,
+            # since they may end up embedded in AdGuard rules and notification actions.
+            if not is_valid_hostname(domain):
                 continue
 
             # 0. Track device & Zero-Trust admission control (Only for physical LAN clients)
@@ -164,7 +292,12 @@ class IngestionWorker:
                 is_lan = False
 
             dev_info = None
-            if is_lan:
+            cached_device = self._device_seen.get(client_ip)
+            if is_lan and cached_device and (time.monotonic() - cached_device[0]) < DEVICE_REFRESH_SEC:
+                # Device already registered moments ago: only re-check a quarantined device's rule
+                if cached_device[1].get("approval_status") == "BLOCKED":
+                    await self._reenforce_quarantine(client_ip)
+            elif is_lan:
                 session = await self.dispatcher.get_session()
                 dev_info = await self.dispatcher.device_resolver.resolve(client_ip, session)
                 mac = getattr(dev_info, "mac", "") or ""
@@ -180,6 +313,7 @@ class IngestionWorker:
                     icon=dev_info.icon,
                     default_status=default_status
                 )
+                self._device_seen[client_ip] = (time.monotonic(), device_record)
                 if is_new and not is_static:
                     logger.info(f"🔔 New network device detected: {client_ip} ({dev_info.name})")
                     alert_identity = mac or (dev_info.name if dev_info.name != client_ip else client_ip)
@@ -198,12 +332,10 @@ class IngestionWorker:
                         )
                         self.storage.set_cooldown(alert_key, "GLOBAL", duration_seconds=86400, reason="DEVICE_ALERT")
                     if admission_enabled and self.settings.admission.quarantine_unapproved:
-                        await self.dispatcher.inject_adguard_rule(f"||*$client={client_ip}")
+                        await self.dispatcher.inject_adguard_rule(quarantine_rule(client_ip))
                 elif device_record.get("approval_status") == "BLOCKED":
                     # Re-enforce quarantine if a blocked device changed DHCP IP
-                    if (datetime.datetime.now().timestamp() - self._notified_cache.get(f"quarantine:{client_ip}", 0)) >= 300:
-                        self._notified_cache[f"quarantine:{client_ip}"] = datetime.datetime.now().timestamp()
-                        await self.dispatcher.inject_adguard_rule(f"||*$client={client_ip}")
+                    await self._reenforce_quarantine(client_ip)
 
             # 1. Check existing decisions (whitelists / blocks)
             decision = self.storage.match_decision(domain, client_ip)
@@ -214,7 +346,9 @@ class IngestionWorker:
             # 1.5 Enforce Active Stanza Sterile (SPEC-024): blackhole non-authorized traffic for shielded IP
             sterile_ok, sterile_reason = evaluate_sterile_chamber_domain(client_ip, domain)
             if not sterile_ok:
-                await self.dispatcher.inject_adguard_rule(f"||{domain}^$client={client_ip}")
+                sterile_rule = f"||{domain}^$client={client_ip}"
+                await self.dispatcher.inject_adguard_rule(sterile_rule)
+                sterile_chamber_manager.record_injected_rule(client_ip, sterile_rule)
                 now_ts = datetime.datetime.now().timestamp()
                 if (now_ts - self._notified_cache.get(f"sterile:{client_ip}:{domain}", 0)) >= 300:
                     self._notified_cache[f"sterile:{client_ip}:{domain}"] = now_ts
@@ -232,7 +366,7 @@ class IngestionWorker:
             crypto_match = evaluate_crypto_financial_threat(domain) if is_shield_active("crypto_vault") else None
             if crypto_match:
                 now_ts = datetime.datetime.now().timestamp()
-                if (now_ts - self._notified_cache.get(domain, 0)) >= 600:
+                if (now_ts - self._notified_cache.get(domain, 0)) >= 600 and self._shield_alert_allowed(domain, client_ip, "crypto"):
                     self._notified_cache[domain] = now_ts
                     logger.warning(f"🚨 CRYPTO / FINANCIAL THREAT DETECTED: {domain} from {client_ip} ({crypto_match.threat_type})")
                     await self.dispatcher.send_mobile_alert(
@@ -248,7 +382,7 @@ class IngestionWorker:
             pricing_match = evaluate_dynamic_pricing_tracker(domain) if is_shield_active("dynamic_pricing") else None
             if pricing_match:
                 now_ts = datetime.datetime.now().timestamp()
-                if (now_ts - self._notified_cache.get(domain, 0)) >= 600:
+                if (now_ts - self._notified_cache.get(domain, 0)) >= 600 and self._shield_alert_allowed(domain, client_ip, "pricing"):
                     self._notified_cache[domain] = now_ts
                     logger.info(f"🛡️ Dynamic pricing tracker intercepted: {domain} from {client_ip} ({pricing_match.tracker_name})")
                     await self.dispatcher.send_mobile_alert(
@@ -264,7 +398,7 @@ class IngestionWorker:
             device_match = evaluate_device_shield(domain)
             if device_match:
                 now_ts = datetime.datetime.now().timestamp()
-                if (now_ts - self._notified_cache.get(domain, 0)) >= 600:
+                if (now_ts - self._notified_cache.get(domain, 0)) >= 600 and self._shield_alert_allowed(domain, client_ip, "device"):
                     self._notified_cache[domain] = now_ts
                     logger.info(f"🛡️ Device Shield alert: {domain} from {client_ip} ({device_match.shield_type})")
                     await self.dispatcher.send_mobile_alert(
@@ -406,6 +540,19 @@ class IngestionWorker:
         # Update high-water mark
         if newest_timestamp and newest_timestamp != current_checkpoint:
             self.storage.set_checkpoint("last_query_time", newest_timestamp)
+
+    async def _reenforce_quarantine(self, client_ip: str) -> None:
+        """Re-applies the quarantine rule of a BLOCKED device (e.g. after a DHCP IP change), at most every 5 min."""
+        key = f"quarantine:{client_ip}"
+        now_ts = time.time()
+        if (now_ts - self._notified_cache.get(key, 0)) >= 300:
+            # The cached record may be stale: never re-quarantine a device the user just approved
+            current = self.storage.get_device(client_ip)
+            if not current or current.get("approval_status") != "BLOCKED":
+                self._device_seen.pop(client_ip, None)
+                return
+            self._notified_cache[key] = now_ts
+            await self.dispatcher.inject_adguard_rule(quarantine_rule(client_ip))
 
     async def _triage_candidate(
         self,

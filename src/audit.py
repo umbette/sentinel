@@ -75,6 +75,50 @@ HIGH_RISK_PORTS = [
 ]
 
 
+# Concurrent TCP probes during a port audit (keeps the scan fast without flooding the LAN)
+PORT_PROBE_CONCURRENCY = 64
+# Only devices seen recently are probed: stale DHCP leases just add timeouts
+PORT_PROBE_MAX_DEVICE_AGE_DAYS = 7
+PORT_PROBE_MAX_DEVICES = 64
+
+
+def read_default_gateway(route_path: str = "/proc/net/route") -> str:
+    """Returns the IPv4 default gateway with the lowest metric from /proc/net/route ('' if unknown)."""
+    best: Tuple[int, str] = (1 << 31, "")
+    try:
+        lines = Path(route_path).read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+    except OSError:
+        return ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 7 or parts[1] != "00000000" or parts[0].startswith(("docker", "br-", "veth", "lo")):
+            continue
+        try:
+            gw_raw = int(parts[2], 16)
+            metric = int(parts[6])
+        except ValueError:
+            continue
+        if gw_raw == 0:
+            continue
+        gw_ip = str(ipaddress.IPv4Address(gw_raw.to_bytes(4, "little")))
+        if metric < best[0]:
+            best = (metric, gw_ip)
+    return best[1]
+
+
+def _recently_seen(device: Dict[str, Any], max_age_days: int) -> bool:
+    raw = str(device.get("last_seen") or "")
+    if not raw:
+        return True
+    try:
+        seen = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=datetime.timezone.utc)
+    return (datetime.datetime.now(datetime.timezone.utc) - seen) <= datetime.timedelta(days=max_age_days)
+
+
 class NetworkAuditEngine:
     def __init__(
         self,
@@ -108,7 +152,6 @@ class NetworkAuditEngine:
         self, session: Optional[aiohttp.ClientSession] = None
     ) -> Dict[str, Any]:
         """Discovers active Wi-Fi and LAN devices, enriches metadata, and checks admission status."""
-        active_devices = []
         base_url = self.settings.adguard.base_url
         creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode(
             "utf-8"
@@ -187,12 +230,18 @@ class NetworkAuditEngine:
                 "high_risk_count": 0,
             }
 
-        # Check up to 10 devices in parallel to keep execution time under 1.5 seconds
-        target_ips = [d["ip"] for d in devices[:10] if d.get("ip")]
+        # Probe every recently seen device (previously only the first 10 were checked),
+        # bounded by a semaphore so the scan stays fast without flooding the LAN.
+        target_ips = [
+            d["ip"] for d in devices
+            if d.get("ip") and _recently_seen(d, PORT_PROBE_MAX_DEVICE_AGE_DAYS)
+        ][:PORT_PROBE_MAX_DEVICES]
+        sem = asyncio.Semaphore(PORT_PROBE_CONCURRENCY)
 
         async def _check_target(target_ip: str, item: Dict[str, Any]):
             port = item["port"]
-            is_open = await self.probe_port(target_ip, port, timeout=0.25)
+            async with sem:
+                is_open = await self.probe_port(target_ip, port, timeout=0.25)
             if is_open:
                 return {
                     "ip": target_ip,
@@ -476,6 +525,7 @@ class NetworkAuditEngine:
         arp_path: str = "/proc/net/arp",
         loadavg_path: str = "/proc/loadavg",
         meminfo_path: str = "/proc/meminfo",
+        route_path: str = "/proc/net/route",
     ) -> Dict[str, Any]:
         """Inspects local Linux ARP table for gateway spoofing / silent LAN nodes and host CPU/RAM pressure."""
         arp_devices: List[Dict[str, str]] = []
@@ -484,6 +534,7 @@ class NetworkAuditEngine:
         gateway_mac = ""
         spoof_alerts: List[str] = []
 
+        default_gw = read_default_gateway(route_path)
         arp_file = Path(arp_path)
         if arp_file.is_file():
             try:
@@ -502,11 +553,18 @@ class NetworkAuditEngine:
                         continue
                     arp_devices.append({"ip": ip_addr, "mac": hw_mac, "iface": dev_iface})
                     mac_to_ips[hw_mac].add(ip_addr)
-                    if ip_addr.endswith(".1"):
-                        gateway_ip = ip_addr
-                        gateway_mac = hw_mac
             except Exception as exc:
                 logger.debug(f"Could not read ARP table {arp_path}: {exc}")
+
+        # Prefer the real default route; fall back to the common ".1" convention
+        arp_by_ip = {d["ip"]: d["mac"] for d in arp_devices}
+        if default_gw and default_gw in arp_by_ip:
+            gateway_ip, gateway_mac = default_gw, arp_by_ip[default_gw]
+        else:
+            for d in arp_devices:
+                if d["ip"].endswith(".1"):
+                    gateway_ip, gateway_mac = d["ip"], d["mac"]
+                    break
 
         if gateway_ip and gateway_mac:
             prev_gw_mac = self.storage.get_checkpoint("gateway_mac_baseline")
@@ -777,7 +835,10 @@ class SecurityAuditWorker:
         threshold = int(getattr(self.settings.audit, "alert_score_threshold", 75))
         cooldown_sec = int(getattr(self.settings.audit, "alert_cooldown_sec", 21600))
 
-        should_alert = (score < threshold) or (crit_ports > 0) or (not dns_ok)
+        spoof_alerts = (report.get("l2_arp") or {}).get("spoof_alerts") or []
+        # ARP spoofing costs exactly 25 points (100 -> 75), which alone never crossed the "< 75" threshold:
+        # it must always alert on its own.
+        should_alert = (score < threshold) or (crit_ports > 0) or (not dns_ok) or bool(spoof_alerts)
         logger.info(
             f"Scheduled Security Audit complete: score={score}/100 ({report.get('status_badge')}), "
             f"open_ports={vuln_audit.get('open_ports_count', 0)}, threats={threats_found}, dns_ok={dns_ok}"
@@ -785,7 +846,7 @@ class SecurityAuditWorker:
 
         if should_alert:
             status_badge = report.get("status_badge", "WARNING")
-            cooldown_key = f"audit_alert:{status_badge}:{crit_ports}:{threats_found}:{int(dns_ok)}"
+            cooldown_key = f"audit_alert:{status_badge}:{crit_ports}:{threats_found}:{int(dns_ok)}:{len(spoof_alerts)}"
             if not self.storage.is_in_cooldown(cooldown_key, "GLOBAL"):
                 recs = report.get("recommendations") or []
                 top_rec = recs[0] if recs else "Verificare la console Sentinel."

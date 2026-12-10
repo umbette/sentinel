@@ -1,5 +1,4 @@
 import json
-import pytest
 from src.config import Settings
 
 def test_config_ha_options_and_supervisor_token(tmp_path, monkeypatch):

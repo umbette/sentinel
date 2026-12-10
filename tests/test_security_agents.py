@@ -147,7 +147,7 @@ async def test_access_log_agent_detects_attacks_and_filters_noise(tmp_path, temp
 async def test_ignora_access_action_sets_cooldown(temp_storage):
     settings = Settings()
     dispatcher = Dispatcher(settings, temp_storage)
-    dispatcher.get_session = AsyncMock(return_value=MagicMock(post=AsyncMock()))
+    dispatcher.get_session = AsyncMock(return_value=MagicMock())  # MagicMock supports "async with"
     await dispatcher._handle_notification_action("IGNORA_ACCESS::PORT_SCAN::45.33.32.156")
     assert temp_storage.is_in_cooldown("access:PORT_SCAN:45.33.32.156", "GLOBAL") is True
 

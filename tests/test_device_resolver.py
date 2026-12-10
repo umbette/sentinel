@@ -1,7 +1,7 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from src.config import Settings
-from src.device_resolver import DeviceResolver, DeviceInfo
+from src.device_resolver import DeviceResolver
 
 class MockAsyncContext:
     def __init__(self, response):

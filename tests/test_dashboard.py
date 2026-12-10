@@ -1,11 +1,7 @@
-import pytest
 from aiohttp.test_utils import AioHTTPTestCase
-from aiohttp import web
 from unittest.mock import AsyncMock, MagicMock
 from src.config import Settings
-from src.storage import StorageEngine
-from src.device_resolver import DeviceResolver
-from src.dashboard import SentinelDashboard, ACTIVE_SHIELDS_LIST
+from src.dashboard import SentinelDashboard
 from src.device_shield import is_essential_companion_domain
 
 class TestSentinelDashboard(AioHTTPTestCase):

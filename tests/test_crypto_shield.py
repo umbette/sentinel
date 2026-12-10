@@ -1,12 +1,10 @@
 import os
 import tempfile
-import pytest
 from src.crypto_shield import (
     evaluate_crypto_financial_threat,
     load_custom_vault,
     reset_to_defaults,
     PROTECTED_CRYPTO_BRANDS,
-    OFFICIAL_RPC_ENDPOINTS,
     DEFAULT_PROTECTED_CRYPTO_BRANDS
 )
 

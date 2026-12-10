@@ -1,7 +1,6 @@
 """Tests for device DHCP deduplication, benign/telemetry noise suppression, and DNS hardening audit."""
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 

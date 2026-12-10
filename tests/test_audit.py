@@ -1,10 +1,8 @@
 import pytest
-import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 from src.config import Settings
-from src.storage import StorageEngine
 from src.device_resolver import DeviceResolver
-from src.audit import NetworkAuditEngine, HIGH_RISK_PORTS
+from src.audit import NetworkAuditEngine
 
 @pytest.fixture
 def audit_engine(temp_storage):

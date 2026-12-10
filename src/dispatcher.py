@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import json
 import logging
 import datetime
@@ -10,7 +9,8 @@ import aiohttp
 import tldextract
 from src.config import Settings
 from src.storage import StorageEngine
-from src.device_resolver import DeviceResolver, DeviceInfo
+from src.device_resolver import DeviceResolver
+from src.adguard_rules import AdGuardRuleManager, is_valid_client_ip, is_valid_hostname, quarantine_rule
 
 logger = logging.getLogger("sentinel.dispatcher")
 
@@ -23,6 +23,11 @@ else:
     _cache_dir = Path(__file__).resolve().parent.parent / "data" / ".tld_cache"
 _cache_dir.mkdir(parents=True, exist_ok=True)
 _extractor = tldextract.TLDExtract(cache_dir=str(_cache_dir))
+
+def _is_public_suffix(domain: str) -> bool:
+    """True when the name is itself a public suffix (e.g. 'com', 'co.uk'): never block/allow those wholesale."""
+    ext = _extractor(domain)
+    return not ext.domain
 
 def get_apex_domain(domain: str) -> str:
     """
@@ -41,7 +46,8 @@ class Dispatcher:
         self.device_resolver = device_resolver or DeviceResolver(settings)
         self._running = False
         self._session: Optional[aiohttp.ClientSession] = None
-        self._rules_lock = asyncio.Lock()
+        # Single shared RMW manager: the dashboard reuses it so concurrent edits never clobber each other
+        self.adguard_rules = AdGuardRuleManager(settings, session_factory=lambda: self.get_session())
 
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -58,52 +64,15 @@ class Dispatcher:
     # -------------------------------------------------------------
     async def inject_adguard_rule(self, rule_str: str) -> bool:
         """
-        Safely appends a rule to AdGuard Home user_rules using Read-Modify-Write.
-        Never overwrites or deletes pre-existing user rules!
+        Safely appends a rule to AdGuard Home user_rules using a serialized Read-Modify-Write.
+        Never overwrites or deletes pre-existing user rules. The rule is tagged by a preceding
+        '! sentinel' comment line (inline comments would make AdGuard ignore the rule).
         """
-        rule_clean = rule_str.strip()
-        if not (rule_clean.endswith("# sentinel") or rule_clean.endswith("# ai-hunter")):
-            rule_clean = f"{rule_clean} # sentinel"
+        return await self.adguard_rules.inject(rule_str)
 
-        session = await self.get_session()
-        creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode("utf-8")
-        auth_header = f"Basic {base64.b64encode(creds).decode('ascii')}"
-        headers = {"Authorization": auth_header}
-        base_url = self.settings.adguard.base_url
-
-        async with self._rules_lock:
-            try:
-                # 1. Read existing filtering status & rules
-                async with session.get(f"{base_url}/control/filtering/status", headers=headers, timeout=5.0) as resp:
-                    if resp.status != 200:
-                        logger.error(f"Failed to fetch AdGuard rules: HTTP {resp.status}")
-                        return False
-                    data = await resp.json()
-
-                current_rules = data.get("user_rules") or []
-
-                # 2. Check if rule is already present
-                rule_core = rule_clean.split("#")[0].strip()
-                for r in current_rules:
-                    if r.split("#")[0].strip() == rule_core:
-                        logger.info(f"Rule already exists in AdGuard Home: {rule_core}")
-                        return True
-
-                # 3. Append rule and write back complete array
-                current_rules.append(rule_clean)
-                payload = {"rules": current_rules}
-
-                async with session.post(f"{base_url}/control/filtering/set_rules", headers=headers, json=payload, timeout=5.0) as resp:
-                    if resp.status in (200, 204):
-                        logger.info(f"Successfully injected rule into AdGuard Home: {rule_clean}")
-                        return True
-                    else:
-                        text = await resp.text()
-                        logger.error(f"Failed to post rules to AdGuard Home: HTTP {resp.status} - {text}")
-                        return False
-            except Exception as e:
-                logger.error(f"Error during AdGuard RMW rule injection: {e}")
-                return False
+    async def remove_adguard_rule(self, rule_str: str) -> bool:
+        """Removes a Sentinel rule (and its marker comment) from AdGuard Home user_rules."""
+        return await self.adguard_rules.remove(rule_str)
 
     # -------------------------------------------------------------
     # 2. Home Assistant Mobile & Persistent Notification Dispatch
@@ -345,7 +314,8 @@ class Dispatcher:
             session = await self.get_session()
             try:
                 logger.info(f"Connecting to Home Assistant WebSocket at {ws_url}...")
-                async with session.ws_connect(ws_url, timeout=10.0) as ws:
+                # heartbeat: detects half-open connections (HA restart, network blip) instead of hanging forever
+                async with session.ws_connect(ws_url, timeout=aiohttp.ClientWSTimeout(ws_close=10.0), heartbeat=30.0) as ws:
                     # 1. Receive auth_required
                     msg = await ws.receive_json()
                     if msg.get("type") != "auth_required":
@@ -397,26 +367,56 @@ class Dispatcher:
 
     async def _handle_notification_action(self, action_str: str):
         """
-        Parses action string: ACTION::domain[::client_ip]
+        Parses action string: ACTION::target[::client_ip]
+
+        Every Home Assistant companion app (and any automation calling fire_event) can emit
+        mobile_app_notification_action events, so targets are strictly validated before
+        they are turned into AdGuard rules or storage decisions.
         """
         if not action_str or "::" not in action_str:
             return
 
         parts = action_str.split("::")
-        verb = parts[0]
-        domain = parts[1]
-        client_ip = parts[2] if len(parts) > 2 else "GLOBAL"
+        verb = parts[0].strip()
+        target = (parts[1] if len(parts) > 1 else "").strip().lower().strip(".")
+        client_ip = (parts[2] if len(parts) > 2 else "GLOBAL").strip()
 
-        logger.info(f"Received mobile action: {verb} on domain: {domain} (scope: {client_ip})")
+        device_verbs = ("APPROVA_DEVICE", "QUARANTENA_DEVICE")
+        domain_verbs = ("BLOCCA_DEVICE", "BLOCCA_GLOBALE", "IGNORA")
+        if verb not in device_verbs + domain_verbs + ("IGNORA_ACCESS",):
+            return  # Not a Sentinel action (other automations share this event type)
+
+        if verb in device_verbs and not is_valid_client_ip(target):
+            logger.warning(f"Rejected mobile action {verb}: invalid device IP {target!r}")
+            return
+        if verb in domain_verbs:
+            if not is_valid_hostname(target):
+                logger.warning(f"Rejected mobile action {verb}: invalid domain {target!r}")
+                return
+            if _is_public_suffix(target):
+                logger.warning(f"Rejected mobile action {verb}: refusing to act on public suffix {target!r}")
+                return
+        if verb == "BLOCCA_DEVICE" and not is_valid_client_ip(client_ip):
+            logger.warning(f"Rejected mobile action {verb}: invalid client IP {client_ip!r}")
+            return
+        if verb == "IGNORA_ACCESS":
+            target = parts[1].strip()  # event type keeps its original case
+            if not target.replace("_", "").isalnum() or (client_ip != "GLOBAL" and not is_valid_client_ip(client_ip)):
+                logger.warning(f"Rejected mobile action {verb}: invalid payload {action_str!r}")
+                return
+
+        domain = target
+        logger.info(f"Received mobile action: {verb} on target: {domain} (scope: {client_ip})")
 
         if verb == "APPROVA_DEVICE":
             self.storage.set_device_status(domain, "APPROVED", notes="Approved via mobile notification")
+            # Lift a previous quarantine, otherwise the device stays blackholed in AdGuard
+            await self.remove_adguard_rule(quarantine_rule(domain))
             logger.info(f"Device {domain} approved via mobile notification")
 
         elif verb == "QUARANTENA_DEVICE":
             self.storage.set_device_status(domain, "BLOCKED", notes="Quarantined via mobile notification")
-            rule = f"||*$client={domain}"
-            await self.inject_adguard_rule(rule)
+            await self.inject_adguard_rule(quarantine_rule(domain))
             logger.info(f"Device {domain} quarantined via mobile notification")
 
         elif verb == "BLOCCA_DEVICE":
@@ -435,7 +435,9 @@ class Dispatcher:
             # Register apex wildcard allow using PSL-aware extraction to avoid whitelisting entire TLDs
             apex = get_apex_domain(domain)
             self.storage.record_decision(f"*.{apex}", "GLOBAL", "ALLOW", expires_at=expires_at, notes="Whitelisted 30 days via mobile app")
-            logger.info(f"Recorded 30-day snooze decision for *.{apex} until {expires_at}")
+            # The wildcard does not cover the bare apex itself: record it too so it is silenced as well
+            self.storage.record_decision(apex, "GLOBAL", "ALLOW", expires_at=expires_at, notes="Whitelisted 30 days via mobile app")
+            logger.info(f"Recorded 30-day snooze decision for {apex} and *.{apex} until {expires_at}")
 
         elif verb == "IGNORA_ACCESS":
             # 30-day snooze for access monitor event (domain holds event_type, client_ip holds source_ip)
@@ -448,7 +450,7 @@ class Dispatcher:
             logger.info(f"Recorded 30-day snooze for access event {domain} from {client_ip}")
 
         # Dismiss persistent notification from Home Assistant UI upon resolution
-        if verb in ("APPROVA_DEVICE", "QUARANTENA_DEVICE"):
+        if verb in device_verbs:
             clean_id = f"sentinel_device_{domain.replace('.', '_')}"
         elif verb == "IGNORA_ACCESS":
             safe_ip = client_ip.replace(".", "_").replace(":", "_")
@@ -462,7 +464,8 @@ class Dispatcher:
                 "Authorization": f"Bearer {self.settings.home_assistant.token}",
                 "Content-Type": "application/json"
             }
-            await session.post(dismiss_url, headers=headers, json={"notification_id": clean_id}, timeout=3.0)
+            async with session.post(dismiss_url, headers=headers, json={"notification_id": clean_id}, timeout=3.0):
+                pass
             logger.info(f"Dismissed persistent notification '{clean_id}'")
         except Exception as e:
             logger.warning(f"Error dismissing persistent notification: {e}")

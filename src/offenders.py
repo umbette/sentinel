@@ -8,9 +8,8 @@ Aggregates and contextualizes intercepted threats and telemetry across 4 distinc
 4. 🌍 By Geography (Destination country / sovereign jurisdiction of exfiltration)
 """
 
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 from collections import defaultdict
-import re
 
 BRAND_PATTERNS = [
     # Smart TVs

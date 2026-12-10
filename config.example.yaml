@@ -26,12 +26,15 @@ heuristics:
 
 storage:
   db_path: "/app/data/hunter_decisions.db"
+  retention_days: 90 # candidates / access events / audit reports older than this are pruned daily
 
 dashboard:
   host: "0.0.0.0"
   port: 8087
   enabled: true
-  api_key: "" # Optional local API key / Bearer token for standalone exposure
+  api_key: "" # Recommended: API key / Bearer token (also settable via SENTINEL_API_KEY). Empty = any LAN client can change rules
+  # Host headers accepted besides IP literals, localhost and *.home.arpa / *.local / *.lan (DNS-rebinding guard)
+  allowed_hosts: []
 
 admission:
   enabled: false

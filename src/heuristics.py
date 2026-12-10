@@ -3,7 +3,7 @@ import math
 import time
 from pathlib import Path
 from collections import Counter
-from typing import Tuple, Dict, Set, Optional
+from typing import Tuple, Dict
 import tldextract
 
 # High-traffic popular services, CDN providers, and enterprise VPN/proxy infra to bypass

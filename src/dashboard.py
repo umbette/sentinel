@@ -1,10 +1,12 @@
 import asyncio
 import base64
 import hmac
+import ipaddress
 import json
 import logging
 from pathlib import Path
 import re
+import time
 import urllib.parse
 from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional
@@ -15,24 +17,52 @@ from src.storage import StorageEngine
 from src.device_resolver import DeviceResolver
 from src.audit import NetworkAuditEngine
 from src.offenders import OffendersAnalyticsEngine
+from src.adguard_rules import AdGuardRuleManager, is_valid_client_ip, is_valid_hostname, quarantine_rule
 from src.device_shield import (
-    evaluate_device_shield,
     is_essential_companion_domain,
     add_runtime_allowlist_domain,
     get_all_shields,
-    get_shield_status,
     set_shield_status,
-    is_shield_active,
     export_shield_states,
 )
 from src.crypto_shield import (
     activate_sterile_chamber,
     deactivate_sterile_chamber,
     get_sterile_chamber_status,
-    is_client_in_sterile_chamber
+    sterile_chamber_manager,
 )
+import tldextract
 
 logger = logging.getLogger("sentinel.dashboard")
+
+# Host header suffixes always accepted (local names). Anything else must be listed in
+# dashboard.allowed_hosts: this defeats DNS-rebinding attacks from malicious web pages.
+_LOCAL_HOST_SUFFIXES = (".home.arpa", ".local", ".lan", ".internal", ".localhost")
+_STATS_CACHE_TTL_SEC = 5.0
+_PSL = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
+
+
+def _host_without_port(host: str) -> str:
+    h = (host or "").strip().lower()
+    if h.startswith("["):
+        return h[1:h.index("]")] if "]" in h else h
+    if h.count(":") == 1:
+        return h.split(":", 1)[0]
+    return h
+
+
+def is_allowed_dashboard_host(host: str, extra_allowed: Optional[List[str]] = None) -> bool:
+    h = _host_without_port(host).rstrip(".")
+    if not h:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    if h == "localhost" or h.endswith(_LOCAL_HOST_SUFFIXES):
+        return True
+    return h in {a.strip().lower().rstrip(".") for a in (extra_allowed or []) if a}
 
 ACTIVE_SHIELDS_LIST = [
     {"id": "dynamic_pricing", "name": "Anti-Dynamic Pricing", "icon": "🛡️", "desc": "Blocco rincari voli e hotel da profilazione", "status": "ATTIVO"},
@@ -1044,7 +1074,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const sample = shield.domains_sample || [];
       if (sample.length > 0) {
         domEl.innerHTML = sample.map(d => `
-          <span style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 3px 8px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #cbd5e1;">${d}</span>
+          <span style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 3px 8px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #cbd5e1;">${escHtml(d)}</span>
         `).join('');
       } else {
         domEl.innerHTML = '<span style="font-size: 11px; color: var(--text-muted);">Tutti i domini della categoria bloccati a livello trie locale.</span>';
@@ -1504,7 +1534,8 @@ class SentinelDashboard:
                  offenders_engine: Optional[OffendersAnalyticsEngine] = None,
                  audit_worker: Optional[Any] = None,
                  access_agent: Optional[Any] = None,
-                 gemini: Optional[Any] = None):
+                 gemini: Optional[Any] = None,
+                 adguard_rules: Optional[AdGuardRuleManager] = None):
         self.settings = settings
         self.storage = storage
         self.resolver = resolver
@@ -1517,13 +1548,26 @@ class SentinelDashboard:
             client_max_size=12 * 1024 * 1024,
             middlewares=[self._auth_and_csrf_middleware],
         )
-        self._adguard_lock = asyncio.Lock()
+        # Shared with the Dispatcher when provided, so all AdGuard RMW cycles are serialized together
+        self.adguard_rules = adguard_rules or AdGuardRuleManager(settings)
+        self._stats_cache: Optional[Dict[str, Any]] = None
+        self._stats_cache_at = 0.0
+        self._stats_lock = asyncio.Lock()
         self.runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._setup_routes()
 
     @web.middleware
     async def _auth_and_csrf_middleware(self, request: web.Request, handler):
+        # 0. DNS-rebinding guard: only local hostnames / IP literals may address the console
+        dash_cfg = getattr(self.settings, "dashboard", None)
+        extra_hosts = list(getattr(dash_cfg, "allowed_hosts", []) or [])
+        if not is_allowed_dashboard_host(request.host, extra_hosts):
+            return web.json_response(
+                {"status": "error", "message": "Host header not allowed (add it to dashboard.allowed_hosts)."},
+                status=421,
+            )
+
         # 1. Cross-origin CSRF guard on state-mutating requests
         if request.method in ("POST", "PUT", "DELETE", "PATCH"):
             origin = request.headers.get("Origin")
@@ -1555,33 +1599,15 @@ class SentinelDashboard:
 
     async def _inject_adguard_user_rule(self, rule_str: str) -> bool:
         """Serialized Read-Modify-Write helper preventing concurrent AdGuard rule overwrites."""
-        base_url = self.settings.adguard.base_url
-        creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode("utf-8")
-        headers = {
-            "Authorization": f"Basic {base64.b64encode(creds).decode('ascii')}",
-            "Content-Type": "application/json",
-        }
-        async with self._adguard_lock:
-            try:
-                timeout = aiohttp.ClientTimeout(total=3.0)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(f"{base_url}/control/filtering/status", headers=headers) as resp:
-                        if resp.status != 200:
-                            return False
-                        data = await resp.json()
-                        user_rules = data.get("user_rules", [])
-                        if rule_str in user_rules:
-                            return True
-                        user_rules.append(rule_str)
-                        async with session.post(
-                            f"{base_url}/control/filtering/set_rules",
-                            headers=headers,
-                            json={"rules": user_rules},
-                        ) as post_resp:
-                            return post_resp.status in (200, 204)
-            except Exception as ag_err:
-                logger.warning(f"AdGuard Home rule sync notice: {ag_err}")
-                return False
+        return await self.adguard_rules.inject(rule_str)
+
+    async def _remove_adguard_user_rule(self, rule_str: str) -> bool:
+        return await self.adguard_rules.remove(rule_str)
+
+    @staticmethod
+    def _protected_ips() -> set:
+        """Never quarantine/sterilize loopback: it would cut off the host's own DNS."""
+        return {"127.0.0.1", "::1", "0.0.0.0", "::"}
 
     def _setup_routes(self):
         self.app.router.add_get("/", self.handle_index)
@@ -1663,6 +1689,16 @@ class SentinelDashboard:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
 
     async def _fetch_adguard_stats(self) -> Dict[str, Any]:
+        """Fetches AdGuard stats, cached briefly: the UI polls 3 endpoints every 8s that all need them."""
+        async with self._stats_lock:
+            now = time.monotonic()
+            if self._stats_cache is not None and (now - self._stats_cache_at) < _STATS_CACHE_TTL_SEC:
+                return self._stats_cache
+            stats = await self._fetch_adguard_stats_uncached()
+            self._stats_cache, self._stats_cache_at = stats, now
+            return stats
+
+    async def _fetch_adguard_stats_uncached(self) -> Dict[str, Any]:
         """Fetches live telemetry statistics from AdGuard Home REST API."""
         base_url = self.settings.adguard.base_url
         creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode("utf-8")
@@ -1775,8 +1811,13 @@ class SentinelDashboard:
         try:
             body = await request.json()
             domain = body.get("domain", "").strip().lower()
-            if not domain or not re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", domain):
+            if not domain or not re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", domain) or not is_valid_hostname(domain):
                 return web.json_response({"status": "error", "message": "Formato dominio non valido."}, status=400)
+            if not _PSL(domain).domain:
+                return web.json_response(
+                    {"status": "error", "message": "Impossibile sbloccare un intero suffisso pubblico (es. co.uk)."},
+                    status=400,
+                )
 
             # 1. Update in-memory allowlist immediately
             add_runtime_allowlist_domain(domain)
@@ -1844,8 +1885,6 @@ class SentinelDashboard:
     async def handle_api_scan(self, request: web.Request) -> web.Response:
         """Executes on-demand network hygiene, exposure probe, and threat backtracking audit."""
         try:
-            base_url = self.settings.adguard.base_url
-            creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode("utf-8")
             timeout = aiohttp.ClientTimeout(total=4.0)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 report = await self.audit_engine.run_audit(session=session, check_ports=True)
@@ -1875,9 +1914,13 @@ class SentinelDashboard:
             ip = (body.get("ip") or "").strip()
             if not ip:
                 return web.json_response({"status": "error", "message": "IP mancante."}, status=400)
+            if not is_valid_client_ip(ip):
+                return web.json_response({"status": "error", "message": "IP non valido."}, status=400)
             if hasattr(self.storage, "set_device_status"):
                 self.storage.set_device_status(ip, "APPROVED", notes="Approved via Dashboard")
-            return web.json_response({"status": "success", "ip": ip, "approval_status": "APPROVED"})
+            # Lift any previous quarantine rule, otherwise the device stays blackholed in AdGuard
+            adguard_synced = await self._remove_adguard_user_rule(quarantine_rule(ip))
+            return web.json_response({"status": "success", "ip": ip, "approval_status": "APPROVED", "adguard_synced": adguard_synced})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
 
@@ -1888,14 +1931,15 @@ class SentinelDashboard:
             ip = (body.get("ip") or "").strip()
             if not ip:
                 return web.json_response({"status": "error", "message": "IP mancante."}, status=400)
+            if not is_valid_client_ip(ip) or ip in self._protected_ips():
+                return web.json_response({"status": "error", "message": "IP non valido o protetto."}, status=400)
             if hasattr(self.storage, "set_device_status"):
                 self.storage.set_device_status(ip, "BLOCKED", notes="Quarantined via Dashboard")
-            
-            # Inject AdGuard blocking rule atomically
-            quarantine_rule = f"||*$client={ip}"
-            await self._inject_adguard_user_rule(quarantine_rule)
 
-            return web.json_response({"status": "success", "ip": ip, "approval_status": "BLOCKED"})
+            # Inject AdGuard blocking rule atomically
+            adguard_synced = await self._inject_adguard_user_rule(quarantine_rule(ip))
+
+            return web.json_response({"status": "success", "ip": ip, "approval_status": "BLOCKED", "adguard_synced": adguard_synced})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
 
@@ -1917,10 +1961,16 @@ class SentinelDashboard:
         try:
             body = await request.json()
             ip = (body.get("ip") or "").strip()
-            duration = int(body.get("duration", 30))
-            reason = body.get("reason", "Hardware Wallet Setup")
+            try:
+                duration = int(body.get("duration", 30))
+            except (TypeError, ValueError):
+                return web.json_response({"status": "error", "message": "Durata non valida."}, status=400)
+            duration = max(1, min(duration, 24 * 60))  # 1 minute .. 24 hours
+            reason = str(body.get("reason", "Hardware Wallet Setup"))[:120]
             if not ip:
                 return web.json_response({"status": "error", "message": "IP mancante."}, status=400)
+            if not is_valid_client_ip(ip) or ip in self._protected_ips():
+                return web.json_response({"status": "error", "message": "IP non valido o protetto."}, status=400)
             res = activate_sterile_chamber(ip, duration_minutes=duration, reason=reason)
             return web.json_response({"status": "success", "session": res})
         except Exception as e:
@@ -1934,6 +1984,9 @@ class SentinelDashboard:
             if not ip:
                 return web.json_response({"status": "error", "message": "IP mancante."}, status=400)
             success = deactivate_sterile_chamber(ip)
+            # Lift the per-domain blackhole rules injected while the chamber was active
+            for rule in sterile_chamber_manager.pop_injected_rules(ip):
+                await self._remove_adguard_user_rule(rule)
             return web.json_response({"status": "success" if success else "not_found", "client_ip": ip, "is_active": False})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)

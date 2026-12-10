@@ -1,5 +1,4 @@
 import pytest
-import os
 import tempfile
 from src.storage import StorageEngine
 from src.heuristics import HeuristicsEngine

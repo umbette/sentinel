@@ -8,7 +8,6 @@ Specialized, zero-latency deterministic privacy and protection shields for:
 4. ⚡ Steam & PC Gaming Latency / Jitter Optimizer (silences launcher telemetry bursts).
 """
 
-import re
 import os
 import time
 import logging

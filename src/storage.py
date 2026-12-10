@@ -1,8 +1,10 @@
 import os
 import ipaddress
+import json
 import sqlite3
 import datetime
-from typing import Optional, List, Dict, Any
+from contextlib import contextmanager
+from typing import Iterator, Optional, List, Dict, Any
 
 _GENERIC_HOSTNAMES = {"localhost", "unknown", "device", "dispositivo", "android-dhcp"}
 
@@ -30,11 +32,20 @@ class StorageEngine:
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
+    @contextmanager
+    def _get_connection(self) -> Iterator[sqlite3.Connection]:
+        """Yields a connection that commits on success, rolls back on error and is ALWAYS closed.
+
+        (``with sqlite3.connect(...)`` alone only manages the transaction, never closes the handle.)
+        """
         conn = sqlite3.connect(self.db_path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def init_db(self):
         with self._get_connection() as conn:
@@ -294,6 +305,12 @@ class StorageEngine:
                     "SELECT * FROM network_devices WHERE LOWER(hostname) = LOWER(?) ORDER BY last_seen DESC LIMIT 1",
                     (clean_host,)
                 ).fetchone()
+                # Hostnames are self-declared (DHCP option 12) and trivially spoofable: never let a device
+                # with a *different* known MAC inherit another device's record and approval status.
+                if matched is not None:
+                    known_mac = _normalize_mac(matched["mac"])
+                    if known_mac and norm_mac and known_mac != norm_mac:
+                        matched = None
 
             if matched:
                 old_ip = matched["ip"]
@@ -335,7 +352,7 @@ class StorageEngine:
                 "SELECT * FROM network_devices ORDER BY last_seen DESC, first_seen DESC"
             ).fetchall()
             seen_macs: set[str] = set()
-            seen_hosts: set[str] = set()
+            seen_hosts: dict[str, set[str]] = {}
             for r in rows:
                 ip = r["ip"]
                 mac = _normalize_mac(r["mac"])
@@ -348,12 +365,15 @@ class StorageEngine:
                         continue
                     seen_macs.add(mac)
                 if status == "APPROVED" and _is_meaningful_hostname(host, ip):
+                    # Same name but distinct known hardware (e.g. two phones both called "iPhone")
+                    # are different devices: merge only when the MACs cannot conflict.
                     hkey = host.lower()
-                    if hkey in seen_hosts:
+                    macs_for_host = seen_hosts.setdefault(hkey, set())
+                    if macs_for_host and (not mac or "" in macs_for_host):
                         conn.execute("DELETE FROM network_devices WHERE ip = ?", (ip,))
                         removed += 1
                         continue
-                    seen_hosts.add(hkey)
+                    macs_for_host.add(mac)
         return removed
 
     def get_devices(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -386,7 +406,6 @@ class StorageEngine:
 
     def save_audit_report(self, health_score: int, devices_scanned: int, open_ports: int, 
                           threats_found: int, dns_healthy: bool, report: Dict[str, Any]) -> int:
-        import json
         with self._get_connection() as conn:
             cursor = conn.execute("""
             INSERT INTO audit_history (health_score, devices_scanned, open_ports_count, threats_found, dns_healthy, report_json)
@@ -395,7 +414,6 @@ class StorageEngine:
             return cursor.lastrowid
 
     def get_latest_audit(self) -> Optional[Dict[str, Any]]:
-        import json
         with self._get_connection() as conn:
             row = conn.execute("SELECT * FROM audit_history ORDER BY id DESC LIMIT 1").fetchone()
             if row:
@@ -458,3 +476,20 @@ class StorageEngine:
                 ).fetchall()
             }
             return {"window_hours": hours, "total": total, "by_type": by_type, "by_severity": by_severity}
+
+    def prune_history(self, retention_days: int = 90) -> Dict[str, int]:
+        """Deletes history rows older than ``retention_days`` (decisions and devices are never pruned)."""
+        if retention_days <= 0:
+            return {}
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=retention_days)).strftime("%Y-%m-%d %H:%M:%S")
+        removed: Dict[str, int] = {}
+        with self._get_connection() as conn:
+            for table, column in (
+                ("candidates_log", "created_at"),
+                ("access_events", "created_at"),
+                ("audit_history", "timestamp"),
+            ):
+                cur = conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (cutoff,))  # noqa: S608 - fixed identifiers
+                if cur.rowcount:
+                    removed[table] = cur.rowcount
+        return removed

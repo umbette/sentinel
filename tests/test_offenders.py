@@ -1,7 +1,5 @@
-import pytest
 import tempfile
 from aiohttp.test_utils import AioHTTPTestCase
-from aiohttp import web
 from src.config import Settings
 from src.storage import StorageEngine
 from src.device_resolver import DeviceResolver

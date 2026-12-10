@@ -38,8 +38,10 @@ async def test_read_modify_write_rule_injection(temp_storage):
         posted_rules = call_args[1]["json"]["rules"]
         assert "||existing-tracker.com^" in posted_rules
         assert "127.0.0.1 custom.lan" in posted_rules
-        assert "||new-telemetry.com^$client=192.168.1.210 # sentinel" in posted_rules
-        assert len(posted_rules) == 3
+        # AdGuard ignores rules carrying an inline "# comment": the tag is a separate "!" comment line
+        assert posted_rules[-2:] == ["! sentinel", "||new-telemetry.com^$client=192.168.1.210"]
+        assert not any("# sentinel" in r for r in posted_rules)
+        assert len(posted_rules) == 4
 
 
 def test_get_apex_domain_psl_awareness():
@@ -62,7 +64,7 @@ async def test_handle_mobile_action_ignora_prevents_cctld_wildcard(temp_storage)
         mock_get_session.return_value = mock_session
         mock_resp = AsyncMock()
         mock_resp.status = 200
-        mock_session.post = AsyncMock(return_value=mock_resp)
+        mock_session.post.return_value = MockAsyncContext(mock_resp)
 
         # Trigger 30-day snooze for a domain with a multi-part ccTLD
         await dispatcher._handle_notification_action("IGNORA::tracking.telemetry.samsung.co.uk::192.168.1.100")

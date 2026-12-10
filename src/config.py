@@ -1,6 +1,6 @@
 import logging
 import os
-from typing import Optional
+from typing import List
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
 import yaml
@@ -43,12 +43,16 @@ class HeuristicsConfig(BaseModel):
 
 class StorageConfig(BaseModel):
     db_path: str = "/app/data/hunter_decisions.db"
+    # History tables (candidates, access events, audit reports) older than this are pruned
+    retention_days: int = 90
 
 class DashboardConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8087
     enabled: bool = True
     api_key: str = ""
+    # Extra Host header values accepted besides IP literals, localhost and *.home.arpa/.local/.lan
+    allowed_hosts: List[str] = Field(default_factory=list)
 
 class AdmissionConfig(BaseModel):
     enabled: bool = False
@@ -99,6 +103,13 @@ class Settings(BaseSettings):
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
+        if not isinstance(data, dict):
+            logger.warning(f"Ignoring malformed config at {config_path}: top-level YAML must be a mapping")
+            data = {}
+        # An empty section ("adguard:" with nothing below) loads as None: treat it as {}
+        for key, value in list(data.items()):
+            if value is None:
+                data[key] = {}
 
         # Merge environment variables (preserve non-empty values over empty env vars)
         adguard_data = data.get("adguard", {})
