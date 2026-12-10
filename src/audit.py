@@ -261,7 +261,7 @@ class NetworkAuditEngine:
                             pc_mac = next((i for i in ids if _MAC_RE.match(i)), "")
                             for cid in ids:
                                 if cid != pc_mac:
-                                    clients.append({"ip": cid, "name": pc.get("name", ""), "mac": pc_mac})
+                                    clients.append({"ip": cid, "name": pc.get("name", ""), "mac": pc_mac, "named": True})
                         clients += data.get("auto_clients") or []
                         for c in clients:
                             ip = (c.get("ip") or "").strip()
@@ -288,6 +288,7 @@ class NetworkAuditEngine:
                                 hostname=name,
                                 category=cat,
                                 icon=icon,
+                                name_is_authoritative=bool(c.get("named")),
                             )
             except Exception as e:
                 logger.debug(f"Audit could not query AdGuard clients: {e}")

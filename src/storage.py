@@ -310,9 +310,11 @@ class StorageEngine:
 
     def upsert_device(self, ip: str, mac: str = "", hostname: str = "", vendor: str = "", 
                       category: str = "DEVICE", icon: str = "🔌", default_status: str = "APPROVED",
-                      notes: str = "") -> tuple[bool, Dict[str, Any]]:
+                      notes: str = "", name_is_authoritative: bool = False) -> tuple[bool, Dict[str, Any]]:
         """
         Upserts a device by IP, deduplicating known devices across DHCP IP changes via MAC or meaningful hostname.
+        name_is_authoritative: the hostname was chosen by the user (named AdGuard client) and replaces
+        an auto-detected one instead of only filling an empty slot.
         Returns (is_new, device_dict).
         """
         norm_mac = _normalize_mac(mac)
@@ -325,13 +327,14 @@ class StorageEngine:
                 conn.execute("""
                 UPDATE network_devices 
                 SET last_seen = CURRENT_TIMESTAMP,
-                    hostname = CASE WHEN (hostname = '' OR hostname IS NULL OR hostname = ip) AND ? != '' THEN ? ELSE hostname END,
+                    hostname = CASE WHEN (? OR hostname = '' OR hostname IS NULL OR hostname = ip) AND ? != '' THEN ? ELSE hostname END,
                     mac = CASE WHEN (mac = '' OR mac IS NULL) AND ? != '' THEN ? ELSE mac END,
                     vendor = CASE WHEN (vendor = '' OR vendor IS NULL) AND ? != '' THEN ? ELSE vendor END,
                     category = CASE WHEN category = 'DEVICE' AND ? != 'DEVICE' THEN ? ELSE category END,
                     icon = CASE WHEN icon = '🔌' AND ? != '🔌' THEN ? ELSE icon END
                 WHERE ip = ?
-                """, (clean_host, clean_host, norm_mac, norm_mac, vendor, vendor, category, category, icon, icon, ip))
+                """, (1 if name_is_authoritative else 0, clean_host, clean_host, norm_mac, norm_mac, vendor, vendor,
+                      category, category, icon, icon, ip))
                 row = conn.execute("SELECT * FROM network_devices WHERE ip = ?", (ip,)).fetchone()
                 return False, dict(row)
 
@@ -356,7 +359,9 @@ class StorageEngine:
 
             if matched:
                 old_ip = matched["ip"]
-                merged_host = matched["hostname"] if _is_meaningful_hostname(matched["hostname"], old_ip) else clean_host
+                merged_host = clean_host if (name_is_authoritative and clean_host) else (
+                    matched["hostname"] if _is_meaningful_hostname(matched["hostname"], old_ip) else clean_host
+                )
                 merged_mac = _normalize_mac(matched["mac"]) or norm_mac
                 merged_vendor = matched["vendor"] or vendor
                 merged_cat = matched["category"] if matched["category"] != "DEVICE" else category

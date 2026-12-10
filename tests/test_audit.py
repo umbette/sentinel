@@ -154,3 +154,19 @@ async def test_audit_devices_names_from_persistent_adguard_clients(audit_engine,
     assert by_ip["192.168.1.170"]["hostname"] == "auto-host"
     assert "10.0.0.0/24" not in by_ip and "tag-id" not in by_ip
     assert "02:00:00:00:00:61" not in by_ip
+
+
+@pytest.mark.asyncio
+async def test_named_adguard_client_replaces_detected_name(audit_engine, temp_storage):
+    # A name the user gave in AdGuard wins over an auto-detected one; an auto client's name does not.
+    temp_storage.upsert_device(ip="192.168.1.143", hostname="Amazon Media Device", category="SMART_DEVICE")
+    temp_storage.upsert_device(ip="192.168.1.150", hostname="Kitchen-Speaker.home")
+    payload = {
+        "clients": [{"name": "Echo Dot 2", "ids": ["192.168.1.143"]}],
+        "auto_clients": [{"ip": "192.168.1.150", "name": "other-name", "source": "rDNS"}],
+    }
+    res = await audit_engine.audit_devices(session=_FakeSession(payload))
+    by_ip = {d["ip"]: d for d in res["devices"]}
+    assert by_ip["192.168.1.143"]["hostname"] == "Echo Dot 2"
+    assert by_ip["192.168.1.143"]["category"] == "SMART_DEVICE"  # a specific category is kept
+    assert by_ip["192.168.1.150"]["hostname"] == "Kitchen-Speaker.home"
