@@ -15,7 +15,8 @@ import base64
 import ipaddress
 import logging
 import re
-from typing import Callable, List, Optional, Tuple
+import urllib.parse
+from typing import Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 
@@ -56,6 +57,35 @@ def rule_core(line: str) -> str:
         if text.endswith(tag):
             return text[: -len(tag)].strip()
     return text
+
+
+# ||host^  /  ||host^$client=IP  /  ||*^$client=IP  (the only shapes Sentinel writes)
+_RULE_SHAPE_RE = re.compile(r"^\|\|(\*|[a-z0-9_.-]+)\^(?:\$client=([0-9a-fA-F:.]+))?$")
+# Hostname used to probe a client-wide quarantine rule (reserved TLD: never resolves anywhere)
+QUARANTINE_PROBE_HOST = "sentinel-probe.example"
+
+
+def rule_probe(rule: str) -> Optional[Tuple[str, str]]:
+    """(hostname, client) that a Sentinel rule must block, or None for shapes it cannot probe."""
+    m = _RULE_SHAPE_RE.match(rule_core(rule).replace("||*$client=", "||*^$client="))
+    if not m:
+        return None
+    host, client = m.group(1), m.group(2) or ""
+    if host == "*":
+        if not client:
+            return None
+        host = QUARANTINE_PROBE_HOST
+    return host, client
+
+
+def sentinel_rules(rules: List[str]) -> List[str]:
+    """Rules written by Sentinel: each line following a ``! sentinel`` marker."""
+    out: List[str] = []
+    for i in range(1, len(rules)):
+        line = rules[i].strip()
+        if rules[i - 1].strip() == SENTINEL_MARKER and line and not line.startswith("!"):
+            out.append(line)
+    return out
 
 
 def _is_legacy_tagged(line: str) -> bool:
@@ -125,6 +155,10 @@ class AdGuardRuleManager:
         self.settings = settings
         self._session_factory = session_factory
         self._lock = asyncio.Lock()
+        # When enabled, every injected rule is re-checked once AdGuard has reloaded its filters
+        self.verify_after_inject = False
+        self.ineffective_rules: List[str] = []
+        self._verify_tasks: set = set()
 
     def _headers(self) -> dict:
         creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode("utf-8")
@@ -172,7 +206,91 @@ class AdGuardRuleManager:
 
     async def inject(self, rule: str) -> bool:
         core = rule_core(rule)
-        return await self._apply(lambda rules: add_rule(rules, core), f"+ {core}")
+        ok = await self._apply(lambda rules: add_rule(rules, core), f"+ {core}")
+        if ok and self.verify_after_inject:
+            task = asyncio.create_task(self.verify_settled(core), name="AdGuardRuleVerify")
+            self._verify_tasks.add(task)
+            task.add_done_callback(self._verify_tasks.discard)
+        return ok
+
+    async def verify_settled(self, rule: str, timeout_sec: float = 20.0, interval_sec: float = 1.0) -> Optional[bool]:
+        """
+        Polls ``verify`` until AdGuard enforces the rule: filters are recompiled asynchronously,
+        typically 2-5 s after ``set_rules``. Logs loudly when a rule never becomes effective.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_sec
+        result: Optional[bool] = None
+        while True:
+            result = await self.verify(rule)
+            if result is not False or loop.time() >= deadline:
+                break
+            await asyncio.sleep(interval_sec)
+        if result is False:
+            # Written but not effective (e.g. overridden by an allowlist rule): never claim protection
+            logger.error(f"AdGuard accepted rule '{rule}' but does NOT enforce it (overridden by an allowlist?).")
+            if rule not in self.ineffective_rules:
+                self.ineffective_rules.append(rule)
+        elif result is True and rule in self.ineffective_rules:
+            self.ineffective_rules.remove(rule)
+        return result
+
+    async def verify(self, rule: str) -> Optional[bool]:
+        """
+        Asks AdGuard whether the rule is actually enforced (``/control/filtering/check_host``).
+        True = the probed host is filtered, False = it resolves, None = not probe-able / API error.
+        """
+        probe = rule_probe(rule)
+        if probe is None:
+            return None
+        host, client = probe
+        query = {"name": host}
+        if client:
+            query["client"] = client
+        url = f"{self.settings.adguard.base_url}/control/filtering/check_host?{urllib.parse.urlencode(query)}"
+        session, owned = await self._session()
+        try:
+            async with session.get(url, headers=self._headers(), timeout=aiohttp.ClientTimeout(total=5.0)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+        except Exception as exc:
+            logger.debug(f"check_host failed for {rule}: {exc}")
+            return None
+        finally:
+            if owned:
+                await session.close()
+        reason = str(data.get("reason") or "")
+        return reason.startswith("Filtered")
+
+    async def verify_all(self) -> Dict[str, object]:
+        """Verifies every Sentinel-owned rule; returns counts and the list of ineffective ones."""
+        base_url = self.settings.adguard.base_url
+        session, owned = await self._session()
+        try:
+            async with session.get(
+                f"{base_url}/control/filtering/status", headers=self._headers(), timeout=aiohttp.ClientTimeout(total=5.0)
+            ) as resp:
+                if resp.status != 200:
+                    return {"checked": 0, "enforced": 0, "ineffective": [], "error": f"HTTP {resp.status}"}
+                data = await resp.json()
+        except Exception as exc:
+            return {"checked": 0, "enforced": 0, "ineffective": [], "error": str(exc)}
+        finally:
+            if owned:
+                await session.close()
+        checked = enforced = 0
+        ineffective: List[str] = []
+        for rule in sentinel_rules(list(data.get("user_rules") or [])):
+            result = await self.verify(rule)
+            if result is None:
+                continue
+            checked += 1
+            if result:
+                enforced += 1
+            else:
+                ineffective.append(rule)
+        return {"checked": checked, "enforced": enforced, "ineffective": ineffective, "error": None}
 
     async def remove(self, rule: str) -> bool:
         core = rule_core(rule)

@@ -30,6 +30,9 @@
 **Sentinel** protects your household LAN and browsers strictly on your own hardware (**zero cloud telemetry, zero phone-home pings, zero external accounts**):
 
 * **Sentinel Core (`src/`):** Autonomous DNS anomaly daemon integrating with **AdGuard Home** and **Home Assistant** — combining Multi-Label Shannon Entropy DGA detection (`H > 3.85`), CDN-safe Malicious IP & DNS-answer correlation (`src/ip_intel.py`), Zero-Trust Device Admission Control, Scan on Demand network auditing, and a dark-mode Ingress/Web Cockpit on port `8087`.
+* **Per-device behavioural baseline:** learns which destinations each device normally contacts (bootstrapped from AdGuard's querylog history) and reports only the *first* contact of a fixed-function device (camera, speaker, TV, plug) with a new destination. Busy devices (PCs, phones) are detected automatically and never profiled. On the reference network: 1 event in 7 days.
+* **Verified enforcement & coverage:** every block/quarantine rule Sentinel writes is re-checked with AdGuard's `check_host`; the audit lists online devices that never query AdGuard (router DNS, hardcoded resolvers, Android Private DNS) and therefore escape every block.
+* **Weekly privacy report:** per-device queries, blocked share, top blocked trackers, new destinations and coverage gaps, pushed to Home Assistant once a week (`/api/report` for the raw data).
 * **15 Deterministic IoT & Privacy Shields:** Stops Smart TV ACR snooping, vacuum camera/LiDAR uploads, 3D printer cloud telemetry, Badbox/Peachpit AOSP C2 beacons, automotive driving brokers, and dynamic travel pricing trackers without breaking companion apps.
 * **Sentinel Shield (`extension/` — Chrome/Edge MV3 `0.4.1`):** Zero-permission-by-default browser extension with Punycode/homograph & brand impersonation detection across 47 SSOT-compiled brands, bare-IP threat protection, Anti-Dynamic Pricing DNR ruleset, and opt-in Cookie & Tracking Param Guard.
 * **Proactive Threat Intelligence (`scripts/proactive_miner.py`):** Compiles zero-trust domain & CDN-excluded C2 IP feeds with sliding TTLs and strict Public Suffix List / RFC 1123 sanitization.
@@ -174,6 +177,17 @@ docker compose up -d
 ```
 
 Access the Cyber Defense Console at `http://your-server-ip:8087`.
+
+Check the installation (AdGuard credentials, querylog settings, Home Assistant token and notify service, rule enforcement):
+
+```bash
+docker exec sentinel python -m src.doctor
+```
+
+Monitoring: `GET /healthz` returns `200` while the AdGuard ingestion loop is alive and `503` when it stalls (used by the container `HEALTHCHECK`; point Uptime Kuma at it).
+Evaluate the baseline on your own history (read-only): `PYTHONPATH=. python scripts/evaluate_baseline.py --replay-days 7`.
+
+> Device quarantine is **DNS-level**: AdGuard stops resolving names for that client. Connections to hardcoded IPs or alternative resolvers are not blocked; full isolation needs a VLAN or router firewall.
 
 ---
 

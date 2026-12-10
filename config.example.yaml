@@ -23,6 +23,26 @@ heuristics:
   rate_burst_threshold: 30
   rate_window_sec: 60
   cleanup_interval_sec: 600
+  # Registrable domains you trust (e.g. your employer's network on a work laptop): never flagged.
+  # Prefer the SENTINEL_TRUSTED_DOMAINS env var (comma separated) to keep them out of versioned files.
+  trusted_domains: []
+
+# Per-device behavioural baseline: learns which destinations each device normally contacts and
+# reports the first contact with a new one. Busy devices (PCs, phones) are detected and not profiled.
+baseline:
+  enabled: true
+  learning_days: 7
+  max_profile_size: 40 # devices learning more registrable domains than this are not monitored
+  max_alerts_per_day: 3 # per device; one extra "profile drift" alert, then silence until tomorrow
+  bootstrap_from_querylog: true # on first start, learn from AdGuard's querylog history
+  bootstrap_max_pages_per_device: 40 # x1000 queries
+
+# Weekly per-device privacy report pushed to Home Assistant
+report:
+  weekly_digest: true
+  weekday: 6 # 0 = Monday ... 6 = Sunday
+  hour: 18
+  timezone: "Europe/Rome"
 
 storage:
   db_path: "/app/data/hunter_decisions.db"

@@ -14,6 +14,7 @@ import ipaddress
 import logging
 from pathlib import Path
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiohttp
@@ -126,11 +127,93 @@ class NetworkAuditEngine:
         storage: StorageEngine,
         resolver: DeviceResolver,
         heuristics: Optional[HeuristicsEngine] = None,
+        adguard_rules: Optional[Any] = None,
     ):
         self.settings = settings
         self.storage = storage
         self.resolver = resolver
         self.heuristics = heuristics or HeuristicsEngine()
+        self.adguard_rules = adguard_rules
+
+    def _adguard_headers(self) -> Dict[str, str]:
+        creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode("utf-8")
+        return {"Authorization": f"Basic {base64.b64encode(creds).decode('ascii')}"}
+
+    async def _adguard_has_client(self, session: aiohttp.ClientSession, ip: str, max_pages: int = 20) -> Optional[bool]:
+        """
+        Whether AdGuard's querylog (its whole retention) holds at least one query from ``ip``.
+        AdGuard scans the log in bounded windows: a short or empty page does NOT mean the end of the
+        history, only an empty/unchanged ``oldest`` cursor does. ``search=`` is a substring match, so
+        results are filtered on the exact client. None = could not tell (API error or page budget).
+        """
+        older_than = ""
+        for _ in range(max_pages):
+            url = f"{self.settings.adguard.base_url}/control/querylog?limit=1000&search={urllib.parse.quote(ip)}"
+            if older_than:
+                url += f"&older_than={urllib.parse.quote(older_than, safe=':')}"
+            try:
+                async with session.get(url, headers=self._adguard_headers(), timeout=10.0) as resp:
+                    if resp.status != 200:
+                        return None
+                    data = await resp.json()
+            except Exception:
+                return None
+            page = data.get("data") or []
+            if any(e.get("client") == ip for e in page):
+                return True
+            oldest = data.get("oldest") or ""
+            if not oldest or oldest == older_than:
+                return False  # whole retention scanned
+            older_than = oldest
+            await asyncio.sleep(0.1)
+        return None
+
+    async def audit_dns_coverage(
+        self, session: Optional[aiohttp.ClientSession], arp_table: List[Dict[str, str]], gateway_ip: str = ""
+    ) -> Dict[str, Any]:
+        """
+        Finds LAN hosts that are online (ARP) but have never queried AdGuard: they use another resolver
+        (router DNS, hardcoded 8.8.8.8, Android "Private DNS"/DoT, DoH) and escape every block and alert.
+        """
+        result: Dict[str, Any] = {"checked": 0, "invisible": [], "error": None}
+        if session is None:
+            result["error"] = "no session"
+            return result
+        devices = self.storage.get_devices() if hasattr(self.storage, "get_devices") else []
+        by_mac = {str(d.get("mac") or "").upper(): d for d in devices if d.get("mac")}
+        by_ip = {d.get("ip"): d for d in devices}
+        since_day = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+        recently_counted = set()
+        if hasattr(self.storage, "get_traffic_since"):
+            try:
+                recently_counted = {row["client_ip"] for row in self.storage.get_traffic_since(since_day)}
+            except Exception:
+                recently_counted = set()
+        for host in arp_table:
+            ip = host.get("ip", "")
+            if not ip or ip == gateway_ip:
+                continue
+            if ip in recently_counted:
+                result["checked"] += 1
+                continue
+            seen = await self._adguard_has_client(session, ip)
+            if seen is None:
+                continue
+            result["checked"] += 1
+            if not seen:
+                dev = by_mac.get(str(host.get("mac") or "").upper()) or by_ip.get(ip) or {}
+                name = dev.get("hostname") or ip
+                result["invisible"].append({"ip": ip, "mac": host.get("mac", ""), "name": name})
+        return result
+
+    async def audit_rule_enforcement(self) -> Dict[str, Any]:
+        """Checks with AdGuard that every Sentinel-written block/quarantine rule is really enforced."""
+        if self.adguard_rules is None:
+            return {"checked": 0, "enforced": 0, "ineffective": [], "error": "not configured"}
+        try:
+            return await self.adguard_rules.verify_all()
+        except Exception as exc:
+            return {"checked": 0, "enforced": 0, "ineffective": [], "error": str(exc)}
 
     async def probe_port(self, ip: str, port: int, timeout: float = 0.25) -> bool:
         """Asynchronously probes a TCP port on a target IP with a strict timeout."""
@@ -450,6 +533,16 @@ class NetworkAuditEngine:
     async def audit_dns_health(
         self, session: Optional[aiohttp.ClientSession] = None
     ) -> Dict[str, Any]:
+        """Retries once: a single slow API answer must not be reported as a broken resolver."""
+        result = await self._audit_dns_health_once(session)
+        if session is not None and not (result["dns_healthy"] and result["filtering_enabled"]):
+            await asyncio.sleep(3.0)
+            result = await self._audit_dns_health_once(session)
+        return result
+
+    async def _audit_dns_health_once(
+        self, session: Optional[aiohttp.ClientSession] = None
+    ) -> Dict[str, Any]:
         """Verifies local DNS resolver availability, filtering status, rule sync, and response latency."""
         base_url = self.settings.adguard.base_url
         creds = f"{self.settings.adguard.username}:{self.settings.adguard.password}".encode(
@@ -460,9 +553,9 @@ class NetworkAuditEngine:
         }
 
         dns_healthy = True
-        latency_ms = 0.8
+        latency_ms: Optional[float] = None  # unmeasured values stay None: never show invented figures
         filtering_enabled = True
-        rules_count = 140
+        rules_count: Optional[int] = None
         dnssec_enabled = None
         recursive_upstream = False
         ipv6_disabled = None
@@ -471,7 +564,7 @@ class NetworkAuditEngine:
             try:
                 start_t = time.perf_counter()
                 async with session.get(
-                    f"{base_url}/control/status", headers=headers, timeout=2.5
+                    f"{base_url}/control/status", headers=headers, timeout=6.0
                 ) as resp:
                     latency_ms = round((time.perf_counter() - start_t) * 1000, 1)
                     if resp.status == 200:
@@ -483,7 +576,7 @@ class NetworkAuditEngine:
                 async with session.get(
                     f"{base_url}/control/filtering/status",
                     headers=headers,
-                    timeout=2.5,
+                    timeout=6.0,
                 ) as f_resp:
                     if f_resp.status == 200:
                         filt_data = await f_resp.json()
@@ -493,7 +586,7 @@ class NetworkAuditEngine:
                 async with session.get(
                     f"{base_url}/control/dns_info",
                     headers=headers,
-                    timeout=2.5,
+                    timeout=6.0,
                 ) as d_resp:
                     if d_resp.status == 200:
                         dns_info = await d_resp.json()
@@ -505,7 +598,7 @@ class NetworkAuditEngine:
                             for u in upstreams
                         )
             except Exception as e:
-                logger.debug(f"Audit could not query AdGuard DNS health: {e}")
+                logger.warning(f"Audit could not query AdGuard DNS health: {type(e).__name__}: {e}")
                 # If AdGuard connection fails, report degraded
                 dns_healthy = False
                 filtering_enabled = False
@@ -613,6 +706,7 @@ class NetworkAuditEngine:
                 pass
 
         return {
+            "arp_table": arp_devices,
             "l2_arp": {
                 "arp_devices": len(arp_devices),
                 "gateway_ip": gateway_ip,
@@ -648,9 +742,19 @@ class NetworkAuditEngine:
         dns_audit = await self.audit_dns_health(session)
 
         # Step 4.5: Layer-2 ARP Spoofing & Host Resource Telemetry
+        # Step 4.2: Are Sentinel's own block/quarantine rules actually enforced by AdGuard?
+        rules_audit = await self.audit_rule_enforcement()
+        ineffective_rules = list(rules_audit.get("ineffective") or [])
+
         l2_host = self.audit_l2_and_host_health()
         l2_arp = l2_host.get("l2_arp", {})
         host_metrics = l2_host.get("host_metrics", {})
+
+        # Step 4.6: LAN hosts that never use AdGuard (invisible to Sentinel and unprotected)
+        dns_coverage = await self.audit_dns_coverage(
+            session, l2_host.get("arp_table") or [], l2_arp.get("gateway_ip", "")
+        )
+        invisible_hosts = dns_coverage.get("invisible") or []
 
         # Step 5: Compute Network Health Score (0 - 100)
         score = 100
@@ -677,6 +781,10 @@ class NetworkAuditEngine:
         # - DNS unhealthy or filtering disabled: -25
         if not dns_audit["dns_healthy"] or not dns_audit["filtering_enabled"]:
             score -= 25
+
+        # - Sentinel rules written but not enforced (false sense of protection): -20
+        if ineffective_rules:
+            score -= 20
 
         # - ARP spoofing detected on gateway: -25
         if l2_arp.get("spoof_alerts"):
@@ -747,6 +855,20 @@ class NetworkAuditEngine:
                 f"🛡️ Rilevati {len(doh_bypasses)} tentativi di bypass via DoH pubblico ({doh_bypasses[0]['domain']}): consigliato bloccare la lista HaGeZi Encrypted DNS e la porta 53 in uscita sul router."
             )
 
+        if invisible_hosts:
+            names = ", ".join(f"{h['name']} ({h['ip']})" if h["name"] != h["ip"] else h["ip"] for h in invisible_hosts[:5])
+            recommendations.append(
+                f"👻 {len(invisible_hosts)} dispositivi online non hanno mai usato AdGuard ({names}): usano un altro DNS "
+                "e sfuggono a blocchi e avvisi. Verifica che il DHCP del router distribuisca il DNS di Sentinel, "
+                "disattiva il 'DNS privato' su Android e blocca DNS (53) e DoT (853) in uscita sul router se possibile."
+            )
+
+        if ineffective_rules:
+            recommendations.append(
+                f"🚨 {len(ineffective_rules)} regole di blocco Sentinel NON sono applicate da AdGuard "
+                f"(es. {ineffective_rules[0]}): probabile allowlist che le scavalca."
+            )
+
         for arp_msg in l2_arp.get("spoof_alerts", []):
             recommendations.append(f"🚨 Layer-2 ARP: {arp_msg}")
 
@@ -757,7 +879,12 @@ class NetworkAuditEngine:
 
         if not recommendations:
             recommendations.append(
-                "✅ Nessuna vulnerabilità, porta critica aperta o tentativo di esfiltrazione dati rilevato. Tutti i 15 scudi operano a piena efficienza."
+                "✅ Nessuna porta critica aperta, nessuna query sospetta nello storico recente e "
+                + (
+                    f"tutte le {rules_audit['checked']} regole di blocco Sentinel risultano applicate da AdGuard."
+                    if rules_audit.get("checked")
+                    else "nessuna regola di blocco Sentinel da verificare."
+                )
             )
 
         report = {
@@ -771,6 +898,8 @@ class NetworkAuditEngine:
             "threats_audit": threat_audit,
             "dns_audit": dns_audit,
             "l2_arp": l2_arp,
+            "rules_audit": rules_audit,
+            "dns_coverage": dns_coverage,
             "host_metrics": host_metrics,
             "recommendations": recommendations,
         }
@@ -838,7 +967,10 @@ class SecurityAuditWorker:
         spoof_alerts = (report.get("l2_arp") or {}).get("spoof_alerts") or []
         # ARP spoofing costs exactly 25 points (100 -> 75), which alone never crossed the "< 75" threshold:
         # it must always alert on its own.
-        should_alert = (score < threshold) or (crit_ports > 0) or (not dns_ok) or bool(spoof_alerts)
+        ineffective_rules = (report.get("rules_audit") or {}).get("ineffective") or []
+        should_alert = (
+            (score < threshold) or (crit_ports > 0) or (not dns_ok) or bool(spoof_alerts) or bool(ineffective_rules)
+        )
         logger.info(
             f"Scheduled Security Audit complete: score={score}/100 ({report.get('status_badge')}), "
             f"open_ports={vuln_audit.get('open_ports_count', 0)}, threats={threats_found}, dns_ok={dns_ok}"
@@ -846,7 +978,10 @@ class SecurityAuditWorker:
 
         if should_alert:
             status_badge = report.get("status_badge", "WARNING")
-            cooldown_key = f"audit_alert:{status_badge}:{crit_ports}:{threats_found}:{int(dns_ok)}:{len(spoof_alerts)}"
+            cooldown_key = (
+                f"audit_alert:{status_badge}:{crit_ports}:{threats_found}:{int(dns_ok)}:"
+                f"{len(spoof_alerts)}:{len(ineffective_rules)}"
+            )
             if not self.storage.is_in_cooldown(cooldown_key, "GLOBAL"):
                 recs = report.get("recommendations") or []
                 top_rec = recs[0] if recs else "Verificare la console Sentinel."
@@ -855,7 +990,8 @@ class SecurityAuditWorker:
                     f"{top_rec}\n\n"
                     f"• Porte critiche: {crit_ports}\n"
                     f"• Minacce DNS recenti: {threats_found}\n"
-                    f"• DNS sano: {'Sì' if dns_ok else 'No'}"
+                    f"• DNS sano: {'Sì' if dns_ok else 'No'}\n"
+                    f"• Regole Sentinel non applicate: {len(ineffective_rules)}"
                 )
                 md = (
                     f"### 🛡️ Audit Periodico di Sicurezza Sentinel\n\n"

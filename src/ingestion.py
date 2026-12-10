@@ -22,6 +22,8 @@ from src.crypto_shield import (
 from src.adguard_rules import is_valid_hostname, quarantine_rule
 from src.device_shield import evaluate_device_shield, is_shield_active
 from src.ip_intel import ThreatIPIndex, extract_answer_ips
+from src.baseline import DeviceBaseline, NEW_DESTINATION, PROFILE_DRIFT, device_key_for
+from src.health import health as default_health
 
 logger = logging.getLogger("sentinel.ingestion")
 
@@ -34,6 +36,25 @@ DEVICE_REFRESH_SEC = 60.0
 SHIELD_ALERT_COOLDOWN_SEC = 24 * 3600
 NOTIFIED_CACHE_TTL_SEC = 3600.0
 HISTORY_PRUNE_INTERVAL_SEC = 24 * 3600
+BASELINE_BOOTSTRAP_CHECKPOINT = "baseline_bootstrapped"
+BASELINE_BOOTSTRAP_PAGE_SIZE = 1000
+_DOCKER_NET = ipaddress.ip_network("172.16.0.0/12")
+
+
+def is_lan_client(client_ip: str) -> bool:
+    """True for addresses of physical LAN / VPN clients (not loopback, link-local or Docker bridges)."""
+    try:
+        parsed = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    return not (
+        parsed.is_loopback
+        or parsed.is_link_local
+        or parsed.is_multicast
+        or parsed.is_unspecified
+        or parsed in _DOCKER_NET
+    )
+
 
 
 def parse_querylog_time(value: Any) -> Optional[datetime.datetime]:
@@ -60,13 +81,16 @@ class IngestionWorker:
     def __init__(self, settings: Settings, storage: StorageEngine, 
                  heuristics: HeuristicsEngine, gemini: GeminiClassifier, 
                  dispatcher: Dispatcher,
-                 ip_intel: Optional[ThreatIPIndex] = None):
+                 ip_intel: Optional[ThreatIPIndex] = None,
+                 baseline: Optional[DeviceBaseline] = None):
         self.settings = settings
         self.storage = storage
         self.heuristics = heuristics
         self.gemini = gemini
         self.dispatcher = dispatcher
         self.ip_intel = ip_intel or ThreatIPIndex()
+        self.baseline = baseline
+        self.health = default_health
         self._running = False
         # In-memory recent notification cache: domain -> timestamp to avoid alert storm
         self._notified_cache: Dict[str, float] = {}
@@ -78,6 +102,7 @@ class IngestionWorker:
         # client_ip -> (monotonic ts of last upsert, device record)
         self._device_seen: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._last_history_prune = 0.0
+        self._bootstrap_task: Optional[asyncio.Task] = None
 
     async def _triage_worker(self, worker_id: int):
         """Asynchronous worker evaluating flagged DNS anomalies via Gemini without blocking AdGuard polling."""
@@ -106,6 +131,7 @@ class IngestionWorker:
         base_url = self.settings.adguard.base_url
         poll_interval = self.settings.adguard.poll_interval_sec
         batch_limit = self.settings.adguard.batch_limit
+        self.health.register("adguard_querylog", max(120.0, poll_interval * 10))
 
         # Security check: warn if BasicAuth is transmitted over unencrypted HTTP on non-loopback network
         if base_url.startswith("http://") and not any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]")):
@@ -123,6 +149,18 @@ class IngestionWorker:
 
         last_cleanup = datetime.datetime.now(datetime.timezone.utc)
 
+        baseline_cfg = getattr(self.settings, "baseline", None)
+        if (
+            self.baseline is not None
+            and self.baseline.enabled
+            and baseline_cfg is not None
+            and baseline_cfg.bootstrap_from_querylog
+            and not self.storage.get_checkpoint(BASELINE_BOOTSTRAP_CHECKPOINT)
+        ):
+            self._bootstrap_task = asyncio.create_task(
+                self.bootstrap_baseline(auth, base_url), name="BaselineBootstrap"
+            )
+
         try:
             while self._running:
                 try:
@@ -131,6 +169,9 @@ class IngestionWorker:
                     entries = await self._fetch_new_querylog_entries(session, auth, base_url, batch_limit)
                     if entries is not None:
                         await self._process_entries(entries)
+                        self.health.ok("adguard_querylog")
+                    else:
+                        self.health.fail("adguard_querylog", "AdGuard querylog unavailable")
 
                     # Periodic maintenance every 10 minutes
                     now = datetime.datetime.now(datetime.timezone.utc)
@@ -142,9 +183,13 @@ class IngestionWorker:
                     break
                 except Exception as e:
                     logger.error(f"Error in ingestion polling cycle: {e}")
+                    self.health.fail("adguard_querylog", f"{type(e).__name__}: {e}")
 
                 await asyncio.sleep(poll_interval)
         finally:
+            if self._bootstrap_task is not None and not self._bootstrap_task.done():
+                self._bootstrap_task.cancel()
+                await asyncio.gather(self._bootstrap_task, return_exceptions=True)
             for w in self._triage_workers:
                 w.cancel()
             if self._triage_workers:
@@ -186,6 +231,75 @@ class IngestionWorker:
                 f"Querylog backlog exceeds {MAX_QUERYLOG_PAGES * batch_limit} entries per poll; oldest entries skipped."
             )
         return collected
+
+    async def bootstrap_baseline(self, auth: aiohttp.BasicAuth, base_url: str) -> int:
+        """
+        One-shot: seeds every known device's destination baseline from AdGuard's querylog history
+        (up to its retention, typically 30 days), so stable devices are monitored from day one
+        instead of after a fresh learning window. Returns the number of destinations learned.
+        """
+        if self.baseline is None:
+            return 0
+        cfg = self.settings.baseline
+        max_pages = max(1, int(cfg.bootstrap_max_pages_per_device))
+        learned = 0
+        self.baseline.bootstrapping = True
+        try:
+            for device in self.storage.get_devices():
+                ip = device.get("ip") or ""
+                if not is_lan_client(ip):
+                    continue
+                key = device_key_for(ip, device)
+                older_than = ""
+                for _page in range(max_pages):
+                    session = await self.dispatcher.get_session()
+                    url = (
+                        f"{base_url}/control/querylog?limit={BASELINE_BOOTSTRAP_PAGE_SIZE}"
+                        f"&search={urllib.parse.quote(ip)}"
+                    )
+                    if older_than:
+                        url += f"&older_than={urllib.parse.quote(older_than, safe=':')}"
+                    async with session.get(url, auth=auth, timeout=30.0) as resp:
+                        if resp.status != 200:
+                            raise RuntimeError(f"querylog HTTP {resp.status}")
+                        data = await resp.json()
+                    page = data.get("data") or []
+                    for idx, entry in enumerate(page):
+                        if idx and idx % 100 == 0:
+                            # The container is CPU-capped: yield so live polling, the HA websocket and
+                            # API timeouts are not starved by this background parse
+                            await asyncio.sleep(0)
+                        # search= is a substring match (192.168.1.1 also matches .10-.19): keep exact client only
+                        if entry.get("client") != ip or entry.get("reason") != "NotFilteredNotFound":
+                            continue
+                        name = ((entry.get("question") or {}).get("name") or "").lower().strip(".")
+                        t_dt = parse_querylog_time(entry.get("time"))
+                        if not name or t_dt is None or not is_valid_hostname(name):
+                            continue
+                        apex = self.heuristics.get_public_apex(name)
+                        if apex:
+                            self.baseline.learn(key, apex, t_dt.timestamp())
+                            learned += 1
+                    # AdGuard scans the log in bounded windows: short pages are normal, only an
+                    # empty/unchanged cursor marks the end of the retained history.
+                    oldest = data.get("oldest") or ""
+                    if not oldest or oldest == older_than:
+                        break
+                    older_than = oldest
+                    await asyncio.sleep(0.5)  # be gentle with AdGuard
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            self.baseline.finalize()
+            raise
+        except Exception as exc:
+            # Partial data is still useful; the bootstrap is retried at the next start
+            logger.warning(f"Baseline bootstrap interrupted: {exc}")
+            self.baseline.finalize()
+            return learned
+        self.baseline.finalize()
+        self.storage.set_checkpoint(BASELINE_BOOTSTRAP_CHECKPOINT, datetime.datetime.now(datetime.timezone.utc).isoformat())
+        logger.info(f"Baseline bootstrap complete: {learned} historical queries learned from AdGuard querylog.")
+        return learned
 
     async def _run_maintenance(self) -> None:
         """Periodic housekeeping: rate buckets, expired decisions, in-memory caches, stale sterile rules, history."""
@@ -255,10 +369,42 @@ class IngestionWorker:
 
         valid_entries.sort(key=lambda x: x[0])
 
+        # Privacy report counters, flushed in one transaction per poll
+        traffic: Dict[Tuple[str, str], List[int]] = {}
+        blocked_apex: Dict[Tuple[str, str, str], int] = {}
+        await self._analyse_entries(valid_entries, traffic, blocked_apex)
+        # Flushed only on success, right before the checkpoint advances: a batch that fails is
+        # re-processed by the next poll and therefore never counted twice.
+        self.storage.add_traffic({k: (v[0], v[1]) for k, v in traffic.items()}, blocked_apex)
+
         for t_dt, entry in valid_entries:
             if newest_dt is None or t_dt > newest_dt:
                 newest_dt = t_dt
                 newest_timestamp = entry.get("time")
+
+        # Update high-water mark
+        if newest_timestamp and newest_timestamp != current_checkpoint:
+            self.storage.set_checkpoint("last_query_time", newest_timestamp)
+
+    def _count_traffic(self, t_dt: datetime.datetime, entry: Dict[str, Any],
+                       traffic: Dict[Tuple[str, str], List[int]],
+                       blocked_apex: Dict[Tuple[str, str, str], int]) -> None:
+        client_ip = entry.get("client", "")
+        if not is_lan_client(client_ip):
+            return
+        day = t_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+        counters = traffic.setdefault((day, client_ip), [0, 0])
+        counters[0] += 1
+        if str(entry.get("reason", "")).startswith("Filtered"):
+            counters[1] += 1
+            name = ((entry.get("question") or {}).get("name") or "").lower().strip(".")
+            if name and is_valid_hostname(name):
+                key = (day, client_ip, self.heuristics.get_apex(name))
+                blocked_apex[key] = blocked_apex.get(key, 0) + 1
+
+    async def _analyse_entries(self, valid_entries, traffic, blocked_apex) -> None:
+        for t_dt, entry in valid_entries:
+            self._count_traffic(t_dt, entry, traffic, blocked_apex)
 
             # Only inspect queries that weren't already blocked by static lists
             reason = entry.get("reason", "")
@@ -277,19 +423,7 @@ class IngestionWorker:
                 continue
 
             # 0. Track device & Zero-Trust admission control (Only for physical LAN clients)
-            is_lan = True
-            try:
-                parsed_ip = ipaddress.ip_address(client_ip)
-                if (
-                    parsed_ip.is_loopback
-                    or parsed_ip.is_link_local
-                    or parsed_ip.is_multicast
-                    or parsed_ip.is_unspecified
-                    or parsed_ip in ipaddress.ip_network("172.16.0.0/12")
-                ):
-                    is_lan = False
-            except ValueError:
-                is_lan = False
+            is_lan = is_lan_client(client_ip)
 
             dev_info = None
             cached_device = self._device_seen.get(client_ip)
@@ -336,6 +470,21 @@ class IngestionWorker:
                 elif device_record.get("approval_status") == "BLOCKED":
                     # Re-enforce quarantine if a blocked device changed DHCP IP
                     await self._reenforce_quarantine(client_ip)
+
+            # 0.5 Per-device destination baseline: learn every destination, report new ones of stable devices
+            baseline_event = None
+            if is_lan and self.baseline is not None and self.baseline.enabled:
+                public_apex = self.heuristics.get_public_apex(domain)
+                if public_apex:
+                    cached = self._device_seen.get(client_ip)
+                    key = device_key_for(client_ip, cached[1] if cached else None)
+                    baseline_event = self.baseline.observe(key, public_apex, now=t_dt.timestamp())
+                    if baseline_event is not None and self.heuristics.is_known_benign(public_apex):
+                        baseline_event = None  # universal CDNs / platforms: learned, never reported
+                    if baseline_event is not None:
+                        self.storage.record_baseline_event(
+                            t_dt.timestamp(), key, client_ip, domain, public_apex, baseline_event.kind
+                        )
 
             # 1. Check existing decisions (whitelists / blocks)
             decision = self.storage.match_decision(domain, client_ip)
@@ -458,14 +607,19 @@ class IngestionWorker:
             # 5. Evaluate multi-label entropy
             is_dga, entropy, flagged_label = self.heuristics.evaluate_entropy(domain)
 
-            if is_dga or is_burst:
+            if is_dga or is_burst or baseline_event is not None:
                 # Check persistent SQLite cooldown (e.g. previously evaluated as benign or already notified telemetry)
                 if self.storage.is_in_cooldown(domain, client_ip):
                     continue
 
                 apex = self.heuristics.get_apex(domain) if hasattr(self.heuristics, "get_apex") else domain
                 burst_cooldown_key = f"burst_apex:{apex}"
-                if is_burst and not is_dga and self.storage.is_in_cooldown(burst_cooldown_key, client_ip):
+                if (
+                    is_burst
+                    and not is_dga
+                    and baseline_event is None
+                    and self.storage.is_in_cooldown(burst_cooldown_key, client_ip)
+                ):
                     continue
 
                 # Debounce notifications (10 minutes per domain)
@@ -505,11 +659,14 @@ class IngestionWorker:
                             client_ip=client_ip,
                             classification="DGA_FLOOD",
                             summary=f"🚨 Flood DGA rilevato ({len(bucket)} domini algoritmici in 60s da {client_ip}). Possibile malware attivo.",
-                            suggested_rule=f"||*$client={client_ip}",
+                            suggested_rule=quarantine_rule(client_ip),
                         )
                         continue
 
-                logger.info(f"Flagged anomaly: domain={domain}, client={client_ip}, DGA={is_dga} (H={entropy}), Burst={is_burst} ({burst_count} req)")
+                logger.info(
+                    f"Flagged anomaly: domain={domain}, client={client_ip}, DGA={is_dga} (H={entropy}), "
+                    f"Burst={is_burst} ({burst_count} req), Baseline={baseline_event.kind if baseline_event else '-'}"
+                )
 
                 if dev_info is None:
                     session = await self.dispatcher.get_session()
@@ -526,6 +683,13 @@ class IngestionWorker:
                     "device_name": getattr(dev_info, "name", ""),
                     "device_category": getattr(dev_info, "device_type", ""),
                 }
+                if baseline_event is not None:
+                    triage_payload["trigger"] = baseline_event.kind
+                    triage_payload["baseline_context"] = (
+                        f"Device normally contacts {baseline_event.profile_size} registrable domains, e.g. "
+                        f"{', '.join(baseline_event.sample_domains) or 'n/a'}. "
+                        f"First-ever contact with: {baseline_event.apex}."
+                    )
 
                 if self._triage_workers:
                     try:
@@ -536,10 +700,6 @@ class IngestionWorker:
                         logger.warning(f"Gemini triage queue full; skipping {domain}")
                 else:
                     await self._triage_candidate(**triage_payload)
-
-        # Update high-water mark
-        if newest_timestamp and newest_timestamp != current_checkpoint:
-            self.storage.set_checkpoint("last_query_time", newest_timestamp)
 
     async def _reenforce_quarantine(self, client_ip: str) -> None:
         """Re-applies the quarantine rule of a BLOCKED device (e.g. after a DHCP IP change), at most every 5 min."""
@@ -565,6 +725,8 @@ class IngestionWorker:
         burst_cooldown_key: str,
         device_name: str = "",
         device_category: str = "",
+        trigger: str = "",
+        baseline_context: str = "",
     ):
         """Records, classifies via Gemini, and dispatches alerts/cooldowns for a flagged domain."""
         candidate_id = self.storage.record_candidate(
@@ -582,6 +744,8 @@ class IngestionWorker:
             is_dga=is_dga,
             device_name=device_name,
             device_category=device_category,
+            trigger=trigger,
+            baseline_context=baseline_context,
         )
 
         # If BENIGN or low risk (< 0.40), dismiss once with 30-day cooldown to eliminate daily noise
@@ -593,17 +757,23 @@ class IngestionWorker:
                 self.storage.set_cooldown(burst_cooldown_key, client_ip, duration_seconds=30 * 86400, reason="BENIGN_BURST")
             return
 
+        summary = audit.summary
+        if trigger == NEW_DESTINATION:
+            summary = f"🆕 Prima connessione di {device_name or client_ip} verso questo dominio. {summary}"
+        elif trigger == PROFILE_DRIFT:
+            summary = f"⚠️ {device_name or client_ip} sta contattando molte destinazioni nuove oggi. {summary}"
+
         # Only send interactive Home Assistant push notification once for actionable threats / telemetry
         notified = await self.dispatcher.send_mobile_alert(
             domain=domain,
             client_ip=client_ip,
             classification=audit.classification,
-            summary=audit.summary,
+            summary=summary,
             suggested_rule=audit.suggested_rule,
         )
 
         if notified:
-            self.storage.update_candidate_status(candidate_id, "NOTIFIED", classification=audit.classification, summary=audit.summary)
+            self.storage.update_candidate_status(candidate_id, "NOTIFIED", classification=audit.classification, summary=summary)
             if audit.classification != "DGA_MALWARE" and audit.risk_score < 0.75:
                 # Telemetry / low-medium bursts are shown once (30-day global domain cooldown, 7-day apex burst cooldown)
                 self.storage.set_cooldown(domain, "GLOBAL", duration_seconds=30 * 86400, reason=audit.classification or "TELEMETRY_NOTIFIED")

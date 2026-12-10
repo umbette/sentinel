@@ -173,7 +173,7 @@ class Dispatcher:
         }
 
         title = f"🔔 Nuovo Dispositivo Wi-Fi: {name}"
-        status_note = "Messo in Quarantena (Isolato)" if quarantine else "Accesso Consentito"
+        status_note = "In quarantena DNS (nessun nome risolto)" if quarantine else "Accesso Consentito"
         message = (
             f"Un nuovo dispositivo si è collegato alla rete:\n"
             f"• Nome: {icon} {name}\n"
@@ -197,7 +197,7 @@ class Dispatcher:
                     },
                     {
                         "action": f"QUARANTENA_DEVICE::{ip}",
-                        "title": "⛔ Metti in Quarantena"
+                        "title": "⛔ Quarantena DNS"
                     }
                 ]
             }

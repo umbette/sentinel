@@ -254,7 +254,7 @@ def test_l2_arp_spoofing_and_host_metrics(tmp_path, temp_storage):
 
     arp.write_text(
         "IP address       HW type     Flags       HW address            Mask     Device\n"
-        "192.168.1.1      0x1         0x2         48:ed:e6:46:5c:60     *        wlp2s0\n"
+        "192.168.1.1      0x1         0x2         02:00:00:00:00:01     *        wlp2s0\n"
         "192.168.1.210    0x1         0x2         60:75:6c:96:23:e8     *        wlp2s0\n",
         encoding="utf-8",
     )

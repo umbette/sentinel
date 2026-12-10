@@ -371,7 +371,7 @@ def evaluate_crypto_financial_threat(hostname: str) -> Optional[CryptoThreatMatc
         return None
 
     # Check official domains of all active brands (defaults + custom vault)
-    for brand_key, brand in PROTECTED_CRYPTO_BRANDS.items():
+    for _brand_key, brand in PROTECTED_CRYPTO_BRANDS.items():
         if any(h_lower == d or h_lower.endswith(f".{d}") for d in brand.get("officialDomains", [])):
             return None
 
@@ -411,7 +411,7 @@ def evaluate_crypto_financial_threat(hostname: str) -> Optional[CryptoThreatMatc
             )
 
     # 4. Check for brand impersonation / typosquatting on DeFi, exchanges, and hardware wallets
-    for brand_key, brand in PROTECTED_CRYPTO_BRANDS.items():
+    for _brand_key, brand in PROTECTED_CRYPTO_BRANDS.items():
         for kw in brand.get("keywords", []):
             escaped = re.escape(kw)
             regex = re.compile(rf"(^|[-_0-9\.]){escaped}([-_0-9\.]|$)", re.I)

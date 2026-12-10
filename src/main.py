@@ -11,6 +11,8 @@ from src.heuristics import HeuristicsEngine
 from src.gemini_client import GeminiClassifier
 from src.dispatcher import Dispatcher
 from src.ingestion import IngestionWorker
+from src.baseline import DeviceBaseline
+from src.report import WeeklyDigestWorker
 from src.device_resolver import DeviceResolver
 from src.dashboard import SentinelDashboard
 from src.audit import NetworkAuditEngine, SecurityAuditWorker
@@ -69,7 +71,8 @@ async def main():
     heuristics = HeuristicsEngine(
         entropy_threshold=settings.heuristics.entropy_threshold,
         rate_burst_threshold=settings.heuristics.rate_burst_threshold,
-        rate_window_sec=settings.heuristics.rate_window_sec
+        rate_window_sec=settings.heuristics.rate_window_sec,
+        trusted_domains=set(settings.heuristics.trusted_domains),
     )
     gemini = GeminiClassifier(
         api_key=settings.gemini.api_key,
@@ -82,10 +85,20 @@ async def main():
     )
     resolver = DeviceResolver(settings, storage=storage)
     dispatcher = Dispatcher(settings, storage, device_resolver=resolver)
-    ingestion = IngestionWorker(settings, storage, heuristics, gemini, dispatcher)
-    audit_engine = NetworkAuditEngine(settings, storage, resolver, heuristics=heuristics)
+    baseline = DeviceBaseline(
+        storage,
+        enabled=settings.baseline.enabled,
+        learning_days=settings.baseline.learning_days,
+        max_profile_size=settings.baseline.max_profile_size,
+        max_alerts_per_day=settings.baseline.max_alerts_per_day,
+    )
+    ingestion = IngestionWorker(settings, storage, heuristics, gemini, dispatcher, baseline=baseline)
+    audit_engine = NetworkAuditEngine(
+        settings, storage, resolver, heuristics=heuristics, adguard_rules=dispatcher.adguard_rules
+    )
     audit_worker = SecurityAuditWorker(settings, storage, audit_engine, dispatcher) if settings.audit.enabled else None
     access_agent = AccessLogAgent(settings, storage, dispatcher) if settings.access_monitor.enabled else None
+    digest_worker = WeeklyDigestWorker(settings, storage, dispatcher, baseline=baseline)
 
     dashboard = SentinelDashboard(
         settings,
@@ -96,6 +109,8 @@ async def main():
         access_agent=access_agent,
         gemini=gemini,
         adguard_rules=dispatcher.adguard_rules,
+        baseline=baseline,
+        digest_worker=digest_worker,
     ) if settings.dashboard.enabled else None
     if dashboard:
         await dashboard.start()
@@ -110,6 +125,9 @@ async def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
 
+    # Every rule Sentinel writes is re-checked against AdGuard once filters have reloaded
+    dispatcher.adguard_rules.verify_after_inject = True
+
     # Repair rules written by older versions with an inline "# sentinel" comment (ignored by AdGuard)
     try:
         await dispatcher.adguard_rules.migrate_legacy()
@@ -121,6 +139,8 @@ async def main():
         workers.append(("SecurityAuditTask", audit_worker.run))
     if access_agent:
         workers.append(("AccessLogAgentTask", access_agent.run))
+    if settings.report.weekly_digest:
+        workers.append(("WeeklyDigestTask", digest_worker.run))
     tasks = [asyncio.create_task(supervise(name, factory, stop_event), name=name) for name, factory in workers]
 
     logger.info("Sentinel Core initialized and active.")

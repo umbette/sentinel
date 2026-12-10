@@ -40,6 +40,26 @@ class HeuristicsConfig(BaseModel):
     rate_burst_threshold: int = 30
     rate_window_sec: int = 60
     cleanup_interval_sec: int = 600
+    # Registrable domains never flagged by entropy/burst/baseline heuristics (e.g. your employer's
+    # corporate domain). Also settable as a comma-separated SENTINEL_TRUSTED_DOMAINS env var.
+    trusted_domains: List[str] = Field(default_factory=list)
+
+class BaselineConfig(BaseModel):
+    enabled: bool = True
+    learning_days: float = 7.0
+    # Devices that learn more destinations than this (PCs, phones) are not monitored
+    max_profile_size: int = 40
+    max_alerts_per_day: int = 3
+    # On first start, learn from AdGuard's querylog history instead of waiting learning_days
+    bootstrap_from_querylog: bool = True
+    bootstrap_max_pages_per_device: int = 40
+
+class ReportConfig(BaseModel):
+    # Weekly per-device privacy digest pushed to Home Assistant
+    weekly_digest: bool = True
+    weekday: int = 6  # 0 = Monday ... 6 = Sunday
+    hour: int = 18
+    timezone: str = "Europe/Rome"
 
 class StorageConfig(BaseModel):
     db_path: str = "/app/data/hunter_decisions.db"
@@ -96,6 +116,8 @@ class Settings(BaseSettings):
     admission: AdmissionConfig = Field(default_factory=AdmissionConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
     access_monitor: AccessMonitorConfig = Field(default_factory=AccessMonitorConfig)
+    baseline: BaselineConfig = Field(default_factory=BaselineConfig)
+    report: ReportConfig = Field(default_factory=ReportConfig)
 
     @classmethod
     def load(cls, config_path: str = "/app/config.yaml") -> "Settings":
@@ -183,6 +205,12 @@ class Settings(BaseSettings):
         if data_dir:
             storage_data["db_path"] = os.path.join(data_dir, "hunter_decisions.db")
         data["storage"] = storage_data
+
+        heur_data = data.get("heuristics", {})
+        env_trusted = [d.strip().lower() for d in os.getenv("SENTINEL_TRUSTED_DOMAINS", "").split(",") if d.strip()]
+        if env_trusted:
+            heur_data["trusted_domains"] = sorted(set(heur_data.get("trusted_domains") or []) | set(env_trusted))
+        data["heuristics"] = heur_data
 
         dash_data = data.get("dashboard", {})
         dash_data["api_key"] = os.getenv("SENTINEL_API_KEY") or os.getenv("DASHBOARD_API_KEY") or dash_data.get("api_key", "")

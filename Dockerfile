@@ -11,18 +11,22 @@ ENV DATA_DIR=/app/data
 RUN groupadd -g 1000 sentinel && useradd -u 1000 -g sentinel -m sentinel && \
     mkdir -p /app/data && chown -R sentinel:sentinel /app
 
-COPY requirements.txt requirements-dev.txt ./
-RUN pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
+# Runtime dependencies only: tests and dev tooling run in CI / the local venv, not in the daemon image
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 COPY sources/ ./sources/
 COPY filters/ ./filters/
 COPY extension/icons/ ./extension/icons/
-COPY tests/ ./tests/
 COPY config.example.yaml ./config.yaml
 
 RUN chown -R sentinel:sentinel /app
 
 USER sentinel
+
+# Liveness of the AdGuard ingestion loop (dashboard /healthz returns 503 when it stalls)
+HEALTHCHECK --interval=60s --timeout=30s --start-period=180s --retries=3 \
+  CMD ["python", "-m", "src.healthcheck"]
 
 CMD ["python", "-m", "src.main"]

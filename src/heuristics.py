@@ -3,7 +3,7 @@ import math
 import time
 from pathlib import Path
 from collections import Counter
-from typing import Tuple, Dict
+from typing import Tuple, Dict, Optional, Set
 import tldextract
 
 # High-traffic popular services, CDN providers, and enterprise VPN/proxy infra to bypass
@@ -53,8 +53,11 @@ MAX_RATE_BUCKETS = 10000
 
 class HeuristicsEngine:
     def __init__(self, entropy_threshold: float = 3.85, 
-                 rate_burst_threshold: int = 30, rate_window_sec: int = 60):
+                 rate_burst_threshold: int = 30, rate_window_sec: int = 60,
+                 trusted_domains: Optional[Set[str]] = None):
         self.entropy_threshold = entropy_threshold
+        # User-declared trusted registrable domains (e.g. corporate network of a work laptop)
+        self.trusted_domains = {d.lower().strip(".") for d in (trusted_domains or ()) if d}
         self.rate_burst_threshold = rate_burst_threshold
         self.rate_window_sec = rate_window_sec
         tld_cache_env = os.environ.get("TLD_CACHE_DIR")
@@ -70,7 +73,8 @@ class HeuristicsEngine:
         self._rate_buckets: Dict[Tuple[str, str], list] = {}
 
     def is_known_benign(self, apex_domain: str) -> bool:
-        return apex_domain.lower() in KNOWN_BENIGN_DOMAINS
+        apex = apex_domain.lower()
+        return apex in KNOWN_BENIGN_DOMAINS or apex in self.trusted_domains
 
     @staticmethod
     def is_benign_infrastructure(domain: str) -> bool:
@@ -90,6 +94,13 @@ class HeuristicsEngine:
         if len(parts) >= 2:
             return ".".join(parts[-2:])
         return clean
+
+    def get_public_apex(self, domain: str) -> Optional[str]:
+        """Registrable domain under a real public suffix, or None for local/reverse names (.home, .arpa, ...)."""
+        ext = self.extractor(domain.lower().strip("."))
+        if not ext.domain or not ext.suffix or ext.suffix == "arpa" or ext.suffix.endswith(".arpa"):
+            return None
+        return f"{ext.domain}.{ext.suffix}"
 
     def evaluate_entropy(self, domain: str) -> Tuple[bool, float, str]:
         """
@@ -116,7 +127,7 @@ class HeuristicsEngine:
         flagged_label = ""
         is_candidate = False
 
-        for label_type, label in labels_to_test:
+        for _label_type, label in labels_to_test:
             # Clean label
             clean = "".join([c for c in label if c.isalnum()])
             if len(clean) < 7:

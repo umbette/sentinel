@@ -4,7 +4,7 @@ import json
 import sqlite3
 import datetime
 from contextlib import contextmanager
-from typing import Iterator, Optional, List, Dict, Any
+from typing import Iterator, Optional, List, Dict, Any, Tuple
 
 _GENERIC_HOSTNAMES = {"localhost", "unknown", "device", "dispositivo", "android-dhcp"}
 
@@ -137,6 +137,48 @@ class StorageEngine:
             );
             CREATE INDEX IF NOT EXISTS idx_access_events_created ON access_events(created_at);
             CREATE INDEX IF NOT EXISTS idx_access_events_ip ON access_events(source_ip);
+
+            CREATE TABLE IF NOT EXISTS baseline_profiles (
+                device_key TEXT PRIMARY KEY,
+                started_at REAL NOT NULL,
+                status TEXT NOT NULL,
+                alerts_day TEXT DEFAULT '',
+                alerts_today INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS baseline_domains (
+                device_key TEXT NOT NULL,
+                apex TEXT NOT NULL,
+                first_seen REAL NOT NULL,
+                PRIMARY KEY (device_key, apex)
+            );
+
+            CREATE TABLE IF NOT EXISTS baseline_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                device_key TEXT NOT NULL,
+                client_ip TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                apex TEXT NOT NULL,
+                kind TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_baseline_events_ts ON baseline_events(ts);
+
+            -- Per-client DNS traffic aggregated per UTC day (privacy report)
+            CREATE TABLE IF NOT EXISTS traffic_daily (
+                day TEXT NOT NULL,
+                client_ip TEXT NOT NULL,
+                total INTEGER NOT NULL DEFAULT 0,
+                blocked INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, client_ip)
+            );
+            CREATE TABLE IF NOT EXISTS blocked_daily (
+                day TEXT NOT NULL,
+                client_ip TEXT NOT NULL,
+                apex TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, client_ip, apex)
+            );
             """)
 
     def get_checkpoint(self, key: str = "last_query_time") -> Optional[str]:
@@ -492,4 +534,124 @@ class StorageEngine:
                 cur = conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (cutoff,))  # noqa: S608 - fixed identifiers
                 if cur.rowcount:
                     removed[table] = cur.rowcount
+            cutoff_day = cutoff[:10]
+            for table in ("traffic_daily", "blocked_daily"):
+                cur = conn.execute(f"DELETE FROM {table} WHERE day < ?", (cutoff_day,))  # noqa: S608 - fixed identifiers
+                if cur.rowcount:
+                    removed[table] = cur.rowcount
+            cutoff_ts = datetime.datetime.strptime(cutoff, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=datetime.timezone.utc
+            ).timestamp()
+            cur = conn.execute("DELETE FROM baseline_events WHERE ts < ?", (cutoff_ts,))
+            if cur.rowcount:
+                removed["baseline_events"] = cur.rowcount
         return removed
+
+    # ------------------------------------------------------------------
+    # Privacy report: per-client DNS traffic counters
+    # ------------------------------------------------------------------
+    def add_traffic(self, totals: Dict[Tuple[str, str], Tuple[int, int]],
+                    blocked: Dict[Tuple[str, str, str], int]) -> None:
+        """Adds one poll's aggregated counters: totals[(day, ip)] = (queries, blocked); blocked[(day, ip, apex)] = n."""
+        if not totals and not blocked:
+            return
+        with self._get_connection() as conn:
+            conn.executemany(
+                "INSERT INTO traffic_daily (day, client_ip, total, blocked) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(day, client_ip) DO UPDATE SET total = total + excluded.total, "
+                "blocked = blocked + excluded.blocked",
+                [(day, ip, t, b) for (day, ip), (t, b) in totals.items()],
+            )
+            conn.executemany(
+                "INSERT INTO blocked_daily (day, client_ip, apex, count) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(day, client_ip, apex) DO UPDATE SET count = count + excluded.count",
+                [(day, ip, apex, n) for (day, ip, apex), n in blocked.items()],
+            )
+
+    def get_traffic_since(self, since_day: str) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT client_ip, SUM(total) AS total, SUM(blocked) AS blocked FROM traffic_daily "
+                "WHERE day >= ? GROUP BY client_ip ORDER BY total DESC",
+                (since_day,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_top_blocked_since(self, since_day: str, client_ip: Optional[str] = None, limit: int = 5) -> List[Dict[str, Any]]:
+        query = "SELECT apex, SUM(count) AS count FROM blocked_daily WHERE day >= ?"
+        params: List[Any] = [since_day]
+        if client_ip:
+            query += " AND client_ip = ?"
+            params.append(client_ip)
+        query += " GROUP BY apex ORDER BY count DESC LIMIT ?"
+        params.append(int(limit))
+        with self._get_connection() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+    def record_baseline_event(self, ts: float, device_key: str, client_ip: str, domain: str, apex: str, kind: str) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO baseline_events (ts, device_key, client_ip, domain, apex, kind) VALUES (?, ?, ?, ?, ?, ?)",
+                (ts, device_key, client_ip, domain, apex, kind),
+            )
+
+    def get_baseline_events_since(self, since_ts: float) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM baseline_events WHERE ts >= ? ORDER BY ts", (since_ts,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Per-device destination baseline (see src/baseline.py)
+    # ------------------------------------------------------------------
+    def get_baseline_profile(self, device_key: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM baseline_profiles WHERE device_key = ?", (device_key,)).fetchone()
+            return dict(row) if row else None
+
+    def save_baseline_profile(self, device_key: str, started_at: float, status: str,
+                              alerts_day: str = "", alerts_today: int = 0) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO baseline_profiles (device_key, started_at, status, alerts_day, alerts_today) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (device_key, started_at, status, alerts_day, alerts_today),
+            )
+
+    def get_baseline_domains(self, device_key: str) -> List[str]:
+        with self._get_connection() as conn:
+            rows = conn.execute("SELECT apex FROM baseline_domains WHERE device_key = ?", (device_key,)).fetchall()
+            return [r["apex"] for r in rows]
+
+    def count_baseline_domains(self, device_key: str) -> int:
+        with self._get_connection() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM baseline_domains WHERE device_key = ?", (device_key,)
+            ).fetchone()[0]
+
+    def get_baseline_overview(self) -> List[Dict[str, Any]]:
+        """Every baseline profile with its learned destination count (one query, for the dashboard)."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT p.device_key, p.started_at, p.status, COUNT(d.apex) AS domains "
+                "FROM baseline_profiles p LEFT JOIN baseline_domains d ON d.device_key = p.device_key "
+                "GROUP BY p.device_key"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_candidates_by_status(self, since_days: int = 7) -> Dict[str, int]:
+        """Number of triaged anomalies per status over the last ``since_days`` days."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) FROM candidates_log WHERE created_at >= datetime('now', ?) GROUP BY status",
+                (f"-{int(since_days)} days",),
+            ).fetchall()
+        return {row[0]: int(row[1]) for row in rows}
+
+    def add_baseline_domain(self, device_key: str, apex: str, first_seen: float) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO baseline_domains (device_key, apex, first_seen) VALUES (?, ?, ?)",
+                (device_key, apex, first_seen),
+            )

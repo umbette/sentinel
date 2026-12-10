@@ -2,6 +2,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 from unittest.mock import AsyncMock, MagicMock
 from src.config import Settings
 from src.dashboard import SentinelDashboard
+from src.health import HealthState
 from src.device_shield import is_essential_companion_domain
 
 class TestSentinelDashboard(AioHTTPTestCase):
@@ -9,7 +10,9 @@ class TestSentinelDashboard(AioHTTPTestCase):
         settings = Settings()
         storage = MagicMock()
         resolver = MagicMock()
-        self.dashboard = SentinelDashboard(settings, storage, resolver)
+        storage.count_candidates_by_status.return_value = {"NOTIFIED": 2, "DISMISSED": 9}
+        self.health = HealthState()
+        self.dashboard = SentinelDashboard(settings, storage, resolver, health=self.health)
         
         # Mock _fetch_adguard_stats so unit test doesn't depend on network
         self.dashboard._fetch_adguard_stats = AsyncMock(return_value={
@@ -29,7 +32,8 @@ class TestSentinelDashboard(AioHTTPTestCase):
         assert "Sentinel Core" in text
         assert "Minacce &amp; Tracker Bloccati" in text or "Minacce & Tracker Bloccati" in text
         assert "Matrice degli Scudi Attivi" in text
-        assert "Risparmio Stima Dynamic Pricing" in text
+        assert "Risparmio" not in text  # no invented savings figures
+        assert "Dispositivi a Profilo Stabile" in text
         assert "Risoluzione Rapida Companion App" in text
         assert "Zero-Knowledge" in text
         assert "fetch('/api/" not in text
@@ -47,20 +51,39 @@ class TestSentinelDashboard(AioHTTPTestCase):
         assert len(data["shields"]) == 15
         assert len(data["top_blocked"]) == 2
         assert data["top_blocked"][0]["domain"] == "api.ad.intl.xiaomi.com"
-        assert data["estimated_savings_eur"] > 0
+        assert "estimated_savings_eur" not in data
         assert data["devices"] == []
-        assert data["system_status"] == "MASSIMA PROTEZIONE ATTIVA"
+        assert data["alerts_7d"] == {"notified": 2, "dismissed": 9}
+        assert data["baseline"]["total"] == 0
+        assert data["system_status"] == "PROTEZIONE ATTIVA"
 
-        # Honest zero-savings check when zero pricing trackers blocked
+        # A stalled critical loop is reported, never hidden behind "protected"
+        self.health.register("adguard_querylog", 120)
+        self.health.fail("adguard_querylog", "HTTP 500")
+        data_bad = await (await self.client.get("/api/stats")).json()
+        assert data_bad["system_status"].startswith("DEGRADATO")
+
+        # AdGuard unreachable (no stats) is not "protected" either
+        self.health.ok("adguard_querylog")
         self.dashboard._fetch_adguard_stats = AsyncMock(return_value={
-            "num_dns_queries": 100,
+            "num_dns_queries": 0,
             "num_blocked_filtering": 0,
-            "top_blocked_domains": []
+            "top_blocked_domains": [],
+            "reachable": False,
         })
-        resp_zero = await self.client.get("/api/stats")
-        data_zero = await resp_zero.json()
-        assert data_zero["estimated_savings_eur"] == 0
-        assert data_zero["pricing_details"]["protected_sessions"] == 0
+        data_zero = await (await self.client.get("/api/stats")).json()
+        assert data_zero["system_status"] == "ADGUARD NON RAGGIUNGIBILE"
+
+    async def test_healthz(self):
+        resp = await self.client.get("/healthz")
+        assert resp.status == 200
+        assert (await resp.json())["status"] == "ok"
+        self.health.register("adguard_querylog", 120)
+        self.health.fail("adguard_querylog", "boom")
+        resp = await self.client.get("/healthz")
+        assert resp.status == 503
+        body = await resp.json()
+        assert body["components"]["adguard_querylog"]["error"] == "boom"
 
     async def test_dashboard_api_blocked_queries(self):
         resp = await self.client.get("/api/blocked_queries")

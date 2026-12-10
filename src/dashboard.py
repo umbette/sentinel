@@ -18,6 +18,9 @@ from src.device_resolver import DeviceResolver
 from src.audit import NetworkAuditEngine
 from src.offenders import OffendersAnalyticsEngine
 from src.adguard_rules import AdGuardRuleManager, is_valid_client_ip, is_valid_hostname, quarantine_rule
+from src.baseline import device_key_for
+from src.health import HealthState, health as default_health
+from src.report import build_report
 from src.device_shield import (
     is_essential_companion_domain,
     add_runtime_allowlist_domain,
@@ -560,7 +563,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </button>
         <div class="badge-status">
           <div class="pulsing-dot"></div>
-          <span id="systemStatus">MASSIMA PROTEZIONE ATTIVA</span>
+          <span id="systemStatus">VERIFICA IN CORSO</span>
         </div>
       </div>
     </header>
@@ -578,24 +581,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card-glow glow-indigo"></div>
         <div class="metric-title">📊 Query DNS Protette</div>
         <div class="metric-value" id="totalQueries">---</div>
-        <div class="metric-sub">Latenza media &lt; 1.2 ms</div>
+        <div class="metric-sub" id="avgLatency">Latenza media -- ms</div>
       </div>
 
-      <div class="metric-card" onclick="openSavingsModal()" style="cursor: pointer;" title="Clicca per visualizzare la metodologia di calcolo trasparente">
+      <div class="metric-card" title="Profili di comportamento per dispositivo: un dispositivo stabile che contatta una destinazione mai vista genera un avviso">
         <div class="card-glow glow-amber"></div>
-        <div class="metric-title" style="display: flex; justify-content: space-between; align-items: center;">
-          <span>💰 Risparmio Stima Dynamic Pricing</span>
-          <span style="font-size: 10px; background: rgba(245, 158, 11, 0.2); color: var(--amber); padding: 2px 6px; border-radius: 4px; text-transform: none; font-weight: 700;">ℹ️ Come è calcolato</span>
-        </div>
-        <div class="metric-value" id="savingsAmount">---</div>
-        <div class="metric-sub" style="color: var(--amber);">Profilatori tariffe aerei/hotel neutralizzati • Clicca per dettagli &rarr;</div>
+        <div class="metric-title">🎯 Dispositivi a Profilo Stabile</div>
+        <div class="metric-value" id="baselineStable">---</div>
+        <div class="metric-sub" id="alertsSummary">-- avvisi inviati • -- anomalie scartate (7 gg)</div>
       </div>
 
       <div class="metric-card">
         <div class="card-glow glow-emerald"></div>
         <div class="metric-title">⚡ Scudi Ingegnerizzati Attivi</div>
         <div class="metric-value" id="shieldsRatio">15 / 15</div>
-        <div class="metric-sub">100% Protezione Hardware & Rete</div>
+        <div class="metric-sub">Scudi abilitati sul totale</div>
       </div>
     </div>
 
@@ -678,6 +678,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div id="deviceList" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px;">
         <!-- Populated by JS -->
       </div>
+    </div>
+
+    <!-- Per-device privacy report -->
+    <div class="panel" style="margin-bottom: 28px;">
+      <div class="panel-header">
+        <div class="panel-title">🔎 Report Privacy per Dispositivo (7 giorni)</div>
+        <button class="btn-action" id="btnSendReport" title="Invia ora il report settimanale a Home Assistant" style="padding: 4px 10px; font-size: 11px;">📨 Invia report</button>
+      </div>
+      <div id="reportSummary" style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">Caricamento...</div>
+      <div id="reportDevices" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px;"></div>
+      <div id="reportFindings" style="margin-top: 12px; font-size: 12px;"></div>
     </div>
 
     <!-- Security Audit & Access Intrusion Agents Panel -->
@@ -814,57 +825,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Dynamic Pricing Calculation Transparency Modal -->
-  <div id="savingsModal" class="modal-overlay" style="display: none;">
-    <div class="modal-box" style="max-width: 640px;">
-      <div class="modal-header">
-        <div style="display: flex; align-items: center; gap: 10px;">
-          <span style="font-size: 26px;">✈️</span>
-          <div>
-            <h3>Trasparenza Calcolo Dynamic Pricing</h3>
-            <span style="font-size: 12px; color: var(--text-muted);">Metodologia scientifica di stima del risparmio su voli e hotel</span>
-          </div>
-        </div>
-        <button class="modal-close" onclick="closeSavingsModal()">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px;">
-          <div style="background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.25); border-radius: 12px; padding: 14px; text-align: center;">
-            <div style="font-size: 11px; font-weight: 700; color: var(--amber); text-transform: uppercase;">Sessioni Protette</div>
-            <div id="savingsSessionsCount" style="font-size: 28px; font-weight: 800; font-family: 'JetBrains Mono', monospace; color: #fff; margin-top: 4px;">--</div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Ricerche viaggi/shopping schermate</div>
-          </div>
-          <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 12px; padding: 14px; text-align: center;">
-            <div style="font-size: 11px; font-weight: 700; color: var(--emerald); text-transform: uppercase;">Tracker Profilanti Bloccati</div>
-            <div id="savingsTrackersCount" style="font-size: 28px; font-weight: 800; font-family: 'JetBrains Mono', monospace; color: #fff; margin-top: 4px;">--</div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Criteo, Demdex, Yieldify, etc.</div>
-          </div>
-        </div>
-
-        <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px; padding: 16px; margin-bottom: 16px;">
-          <h4 style="font-size: 13px; font-weight: 700; color: #f1f5f9; margin-bottom: 8px;">Come funziona l'aumento dei prezzi e cosa fa Sentinel:</h4>
-          <p style="font-size: 12px; color: #94a3b8; line-height: 1.6; margin-bottom: 10px;">
-            Quando cerchi un volo (es. Ryanair, EasyJet, Lufthansa) o una camera d'hotel più volte dallo stesso browser o rete, reti terze di behavioural retargeting e yield management profilano la tua intenzione d'acquisto ad alta urgenza. Alla seconda o terza ricerca, il prezzo mostrato aumenta tra il <strong>7% e il 15%</strong> per creare scarsità artificiale.
-          </p>
-          <p style="font-size: 12px; color: #94a3b8; line-height: 1.6;">
-            Sentinel silenzia deterministicamente i domini di raccolta dati di yield optimization prima che lascino il router. Per i portali di viaggio appari sempre come un utente nuovo e anonimo, azzerando i rincari da profilazione.
-          </p>
-        </div>
-
-        <div style="border-left: 3px solid var(--indigo); padding-left: 12px; font-size: 11px; color: #94a3b8; line-height: 1.5;">
-          <strong>Formula Trasparente Benchmark OECD / FTC:</strong><br>
-          <code style="font-family: 'JetBrains Mono', monospace; color: #cbd5e1;">Risparmio = Sessioni Protette &times; &euro;24.50 (rincaro medio evitato su biglietto aereo A/R)</code>.<br>
-          I valori si basano sugli studi empirici della Federal Trade Commission (FTC) e del Comitato Concorrenza dell'OECD sui motori di pricing algoritmico.
-        </div>
-      </div>
-    </div>
-  </div>
-
   <script>
     let currentShieldsData = [];
     let activeFilter = 'ALL';
     let activeModalShieldId = null;
-    let currentPricingDetails = null;
     const _dashApiKey = new URLSearchParams(window.location.search).get('api_key') || '';
 
     function escHtml(v) {
@@ -893,19 +857,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('blockedCount').innerText = Number(data.blocked_queries).toLocaleString();
         document.getElementById('totalQueries').innerText = Number(data.dns_queries).toLocaleString();
         document.getElementById('blockedRatio').innerText = data.blocked_percentage + '% del traffico totale';
-        document.getElementById('savingsAmount').innerText = '€ ' + Number(data.estimated_savings_eur).toLocaleString();
+        const bl = data.baseline || {};
+        document.getElementById('baselineStable').innerText = (bl.stable || 0) + ' / ' + (bl.total || 0);
+        const al = data.alerts_7d || {};
+        document.getElementById('alertsSummary').innerText =
+          (al.notified || 0) + ' avvisi inviati • ' + (al.dismissed || 0) + ' anomalie scartate (7 gg)';
+        document.getElementById('avgLatency').innerText =
+          data.avg_processing_ms != null ? 'Latenza media ' + data.avg_processing_ms + ' ms' : 'Latenza media n/d';
+        document.getElementById('systemStatus').innerText = data.system_status || 'STATO SCONOSCIUTO';
         document.getElementById('shieldsRatio').innerText = data.shields_active + ' / ' + data.shields_total;
 
         currentShieldsData = data.shields || [];
-        currentPricingDetails = data.pricing_details || null;
         renderShieldsGrid(currentShieldsData);
         if (activeModalShieldId) {
           openShieldModal(activeModalShieldId);
         } else {
           const urlParams = new URLSearchParams(window.location.search);
-          if (urlParams.get('modal') === 'savings') {
-            openSavingsModal();
-          } else if (urlParams.get('shield')) {
+          if (urlParams.get('shield')) {
             openShieldModal(urlParams.get('shield'));
           }
         }
@@ -950,18 +918,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div style="display: flex; align-items: center; gap: 6px;">
                   <span style="background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.4); color: #f59e0b; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;">IN ATTESA</span>
                   <button class="btn-action btn-approve-dev" data-ip="${ipEsc}" title="Autorizza dispositivo" style="background: #10b981; color: #fff; padding: 3px 8px; font-size: 11px;">✅ Approva</button>
-                  <button class="btn-action btn-block-dev" data-ip="${ipEsc}" title="Isola in quarantena" style="background: #f43f5e; color: #fff; padding: 3px 8px; font-size: 11px;">⛔ Isola</button>
+                  <button class="btn-action btn-block-dev" data-ip="${ipEsc}" title="Quarantena DNS: AdGuard non risolve più alcun nome per questo dispositivo (le connessioni dirette a IP restano possibili)" style="background: #f43f5e; color: #fff; padding: 3px 8px; font-size: 11px;">⛔ Isola</button>
                 </div>
               `;
             } else if (status === 'BLOCKED') {
               badgeHtml = `
                 <div style="display: flex; align-items: center; gap: 6px;">
-                  <span style="background: rgba(244, 63, 94, 0.15); border: 1px solid rgba(244, 63, 94, 0.4); color: #f43f5e; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;">QUARANTENA</span>
+                  <span style="background: rgba(244, 63, 94, 0.15); border: 1px solid rgba(244, 63, 94, 0.4); color: #f43f5e; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;">QUARANTENA DNS</span>
                   <button class="btn-action btn-approve-dev" data-ip="${ipEsc}" title="Sblocca dispositivo" style="background: rgba(255,255,255,0.08); color: #fff; padding: 3px 8px; font-size: 11px;">🔓 Sblocca</button>
                 </div>
               `;
             } else {
               badgeHtml = `<span class="device-badge">PROTETTO</span>`;
+            }
+
+            const bl = d.baseline || null;
+            let baselineTxt = '';
+            if (bl && bl.status === 'STABLE') {
+              baselineTxt = `🎯 profilo stabile · ${Number(bl.domains)} destinazioni note`;
+            } else if (bl && bl.status === 'LEARNING') {
+              baselineTxt = `📈 apprendimento · ${Number(bl.domains)} destinazioni · ${Number(bl.learning_days_left)} gg rimasti`;
+            } else if (bl && bl.status === 'DYNAMIC') {
+              baselineTxt = `🔀 traffico vario (${Number(bl.domains)}+ destinazioni) · non profilato`;
             }
 
             return `
@@ -971,6 +949,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                   <div>
                     <div class="device-name">${escHtml(d.name)}</div>
                     <div class="device-ip">${ipEsc}</div>
+                    ${baselineTxt ? `<div class="device-ip" style="opacity: 0.75;">${escHtml(baselineTxt)}</div>` : ''}
                   </div>
                 </div>
                 ${badgeHtml}
@@ -1109,18 +1088,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    function openSavingsModal() {
-      if (currentPricingDetails) {
-        document.getElementById('savingsSessionsCount').innerText = currentPricingDetails.protected_sessions || '0';
-        document.getElementById('savingsTrackersCount').innerText = currentPricingDetails.pricing_trackers_blocked || '0';
-      }
-      document.getElementById('savingsModal').style.display = 'flex';
-    }
-
-    function closeSavingsModal() {
-      document.getElementById('savingsModal').style.display = 'none';
-    }
-
     async function unbreakDomain(domain) {
       if (!domain) return;
       try {
@@ -1238,7 +1205,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const threatsCount = rep.threats_audit ? rep.threats_audit.threats_found : 0;
       const devTotal = rep.devices_audit ? rep.devices_audit.total_devices : 0;
       const dnsHealthy = rep.dns_audit ? rep.dns_audit.dns_healthy : true;
-      const dnsLatency = rep.dns_audit && rep.dns_audit.latency_ms != null ? rep.dns_audit.latency_ms : 0.8;
+      const dnsLatency = rep.dns_audit && rep.dns_audit.latency_ms != null ? rep.dns_audit.latency_ms : 'n/d';
       const dnsSecBadge = rep.dns_audit && rep.dns_audit.dnssec_enabled ? ' • DNSSEC OK' : '';
       const dnsRecBadge = rep.dns_audit && rep.dns_audit.recursive_upstream ? ' • Unbound' : '';
 
@@ -1307,7 +1274,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     async function quarantineDevice(ip) {
       if (!ip) return;
-      if (!confirm(`Sei sicuro di voler isolare in quarantena il dispositivo ${ip}?`)) return;
+      if (!confirm(`Mettere ${ip} in quarantena DNS?\n\nAdGuard smetterà di risolvere qualsiasi nome per questo dispositivo. Non è un isolamento di rete: connessioni dirette a IP o DNS alternativi restano possibili (per un isolamento completo serve una VLAN o il firewall del router).`)) return;
       try {
         const resp = await apiFetch('./api/devices/block', {
           method: 'POST',
@@ -1316,7 +1283,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
         const data = await resp.json();
         if (resp.ok && data.status === 'success') {
-          showToast(`⛔ Dispositivo ${ip} isolato in quarantena!`);
+          showToast(`⛔ Quarantena DNS attiva per ${ip}`);
           updateDashboard();
         } else {
           alert('Errore quarantena: ' + (data.message || 'Errore sconosciuto'));
@@ -1520,6 +1487,51 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     fetchOffenders();
     fetchSecurityAgents();
     setInterval(() => { updateDashboard(); fetchOffenders(); fetchSecurityAgents(); }, 8000);
+    fetchReport();
+    setInterval(fetchReport, 60000);
+    document.getElementById('btnSendReport').addEventListener('click', async () => {
+      const btn = document.getElementById('btnSendReport');
+      btn.disabled = true;
+      try {
+        const resp = await apiFetch('./api/report/send', { method: 'POST' });
+        btn.innerText = resp.ok ? '✅ Inviato' : '⚠️ Invio fallito';
+      } catch (e) {
+        btn.innerText = '⚠️ Invio fallito';
+      }
+      setTimeout(() => { btn.innerText = '📨 Invia report'; btn.disabled = false; }, 4000);
+    });
+
+    async function fetchReport() {
+      try {
+        const resp = await apiFetch('./api/report?days=7');
+        if (!resp.ok) return;
+        const rep = await resp.json();
+        const t = rep.totals || {};
+        document.getElementById('reportSummary').innerText =
+          `${Number(t.queries || 0).toLocaleString()} query • ${Number(t.blocked || 0).toLocaleString()} bloccate (${t.blocked_pct || 0}%) • ` +
+          `${t.alerts_notified || 0} avvisi inviati • ${(rep.new_destinations || []).length} nuove destinazioni`;
+        const devs = (rep.devices || []).slice().sort((a, b) => b.blocked - a.blocked).slice(0, 12);
+        document.getElementById('reportDevices').innerHTML = devs.length ? devs.map(d => {
+          const top = (d.top_blocked || []).map(b => `${escHtml(b.apex)} (${Number(b.count)})`).join(', ') || '—';
+          return `
+            <div class="device-item" style="flex-direction: column; align-items: flex-start; gap: 4px;">
+              <div class="device-name">${escHtml(d.icon || '🔌')} ${escHtml(d.name)}</div>
+              <div class="device-ip">${Number(d.blocked).toLocaleString()} / ${Number(d.queries).toLocaleString()} bloccate (${Number(d.blocked_pct)}%)</div>
+              <div class="device-ip" style="opacity: 0.75;">${top}</div>
+            </div>`;
+        }).join('') : '<span style="font-size:12px; color: var(--text-muted);">Nessun dato ancora: i contatori si riempiono con il traffico.</span>';
+        const findings = [];
+        (rep.invisible_devices || []).forEach(h => findings.push(
+          `👻 <strong>${escHtml(h.name)}</strong> (${escHtml(h.ip)}) è online ma non usa AdGuard: nessun blocco né avviso per questo dispositivo.`));
+        (rep.ineffective_rules || []).forEach(r => findings.push(
+          `🚨 Regola Sentinel non applicata da AdGuard: <code>${escHtml(r)}</code>`));
+        (rep.new_destinations || []).slice(-5).forEach(ev => findings.push(
+          `🆕 ${escHtml(ev.device)} → <code>${escHtml(ev.domain)}</code> (${escHtml(String(ev.when).slice(0, 10))})`));
+        document.getElementById('reportFindings').innerHTML = findings.map(f => `<div style="margin-bottom: 4px;">${f}</div>`).join('');
+      } catch (e) {
+        document.getElementById('reportSummary').innerText = 'Report non disponibile.';
+      }
+    }
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
@@ -1535,8 +1547,14 @@ class SentinelDashboard:
                  audit_worker: Optional[Any] = None,
                  access_agent: Optional[Any] = None,
                  gemini: Optional[Any] = None,
-                 adguard_rules: Optional[AdGuardRuleManager] = None):
+                 adguard_rules: Optional[AdGuardRuleManager] = None,
+                 baseline: Optional[Any] = None,
+                 health: Optional[HealthState] = None,
+                 digest_worker: Optional[Any] = None):
         self.settings = settings
+        self.baseline = baseline
+        self.digest_worker = digest_worker
+        self.health = health or default_health
         self.storage = storage
         self.resolver = resolver
         self.audit_engine = audit_engine or NetworkAuditEngine(settings, storage, resolver)
@@ -1622,6 +1640,9 @@ class SentinelDashboard:
         self.app.router.add_post("/api/report_unbreak", self.handle_api_report_unbreak)
         self.app.router.add_post("/api/scan", self.handle_api_scan)
         self.app.router.add_get("/api/scan/latest", self.handle_api_scan_latest)
+        self.app.router.add_get("/healthz", self.handle_healthz)
+        self.app.router.add_get("/api/report", self.handle_api_report)
+        self.app.router.add_post("/api/report/send", self.handle_api_report_send)
         self.app.router.add_get("/api/devices", self.handle_api_devices)
         self.app.router.add_post("/api/devices/approve", self.handle_api_approve_device)
         self.app.router.add_post("/api/devices/block", self.handle_api_block_device)
@@ -1707,7 +1728,8 @@ class SentinelDashboard:
         stats = {
             "num_dns_queries": 0,
             "num_blocked_filtering": 0,
-            "top_blocked_domains": []
+            "top_blocked_domains": [],
+            "reachable": False,
         }
 
         try:
@@ -1716,8 +1738,12 @@ class SentinelDashboard:
                 async with session.get(f"{base_url}/control/stats", headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json()
+                        stats["reachable"] = True
                         stats["num_dns_queries"] = data.get("num_dns_queries", 0)
                         stats["num_blocked_filtering"] = data.get("num_blocked_filtering", 0)
+                        avg = data.get("avg_processing_time")
+                        if isinstance(avg, (int, float)):
+                            stats["avg_processing_ms"] = round(float(avg) * 1000.0, 2)
                         
                         top_raw = data.get("top_blocked_domains", [])
                         parsed_top = []
@@ -1737,17 +1763,13 @@ class SentinelDashboard:
         blocked_queries = stats["num_blocked_filtering"]
         percentage = round((blocked_queries / dns_queries * 100), 1) if dns_queries > 0 else 0.0
 
-        # Transparent Dynamic Pricing & Consumer Protection Calculation:
-        pricing_hits = sum(
-            t["count"] for t in stats["top_blocked_domains"] 
-            if any(k in t["domain"].lower() for k in ("criteo", "demdex", "everest", "yieldify", "sessioncam", "bouncex", "adroll", "clarity", "xiaomi"))
-        )
-        # Empirical FTC / OECD consumer benchmark:
-        # A travel/shopping comparison session produces ~8 tracking beacons.
-        # Benchmark savings: €24.50 avg dynamic surcharge avoided on repeated flight/hotel searches.
-        protected_sessions = max(1, pricing_hits // 8) if pricing_hits > 0 else 0
-        savings_per_session = 24.50
-        estimated_savings = int(protected_sessions * savings_per_session)
+        baseline_overview: Dict[str, Any] = {}
+        if self.baseline is not None:
+            try:
+                overview = self.baseline.overview()
+                baseline_overview = overview if isinstance(overview, dict) else {}
+            except Exception as exc:
+                logger.debug(f"Baseline overview unavailable: {exc}")
 
         devices_list: List[Dict[str, Any]] = []
         if hasattr(self.storage, "get_devices"):
@@ -1760,7 +1782,8 @@ class SentinelDashboard:
                             "ip": d.get("ip"),
                             "icon": d.get("icon") or "🔌",
                             "approval_status": d.get("approval_status", "APPROVED"),
-                            "category": d.get("category", "DEVICE")
+                            "category": d.get("category", "DEVICE"),
+                            "baseline": baseline_overview.get(device_key_for(d.get("ip") or "", d)),
                         }
                         for d in res if isinstance(d, dict)
                     ]
@@ -1770,25 +1793,68 @@ class SentinelDashboard:
         all_shields = get_all_shields()
         active_count = len([s for s in all_shields if s.get("status") != "DISABLED"])
 
+        alerts_7d = {"notified": 0, "dismissed": 0}
+        if hasattr(self.storage, "count_candidates_by_status"):
+            try:
+                counts = self.storage.count_candidates_by_status(7)
+                if isinstance(counts, dict):
+                    alerts_7d = {"notified": int(counts.get("NOTIFIED", 0)), "dismissed": int(counts.get("DISMISSED", 0))}
+            except Exception:
+                pass
+
+        system_status = self._system_status(stats)
+
         payload = {
             "dns_queries": dns_queries,
             "blocked_queries": blocked_queries,
             "blocked_percentage": percentage,
-            "estimated_savings_eur": estimated_savings,
-            "pricing_details": {
-                "pricing_trackers_blocked": pricing_hits,
-                "protected_sessions": protected_sessions,
-                "benchmark_eur_per_session": savings_per_session,
-                "methodology": "FTC & OECD Algorithmic Pricing Benchmark (rincaro medio evitato del 12% su sessioni di comparazione voli e hotel protette)."
+            "avg_processing_ms": stats.get("avg_processing_ms"),
+            "baseline": {
+                "total": len(devices_list),
+                "stable": sum(1 for d in devices_list if (d.get("baseline") or {}).get("status") == "STABLE"),
+                "learning": sum(1 for d in devices_list if (d.get("baseline") or {}).get("status") == "LEARNING"),
+                "dynamic": sum(1 for d in devices_list if (d.get("baseline") or {}).get("status") == "DYNAMIC"),
             },
+            "alerts_7d": alerts_7d,
             "shields_total": len(all_shields),
             "shields_active": active_count,
             "shields": all_shields,
             "top_blocked": stats["top_blocked_domains"],
             "devices": devices_list,
-            "system_status": "MASSIMA PROTEZIONE ATTIVA"
+            "system_status": system_status,
         }
         return web.json_response(payload)
+
+    def _system_status(self, stats: Dict[str, Any]) -> str:
+        """Honest one-line status: degraded loops or an unreachable AdGuard are never shown as 'protected'."""
+        snap = self.health.snapshot()
+        failing = [name for name, comp in snap["components"].items() if not comp["ok"]]
+        if failing:
+            return "DEGRADATO: " + ", ".join(failing)
+        if not stats.get("reachable", True):
+            return "ADGUARD NON RAGGIUNGIBILE"
+        return "PROTEZIONE ATTIVA"
+
+    async def handle_api_report(self, request: web.Request) -> web.Response:
+        """Per-device privacy report (default: last 7 days)."""
+        try:
+            days = max(1, min(90, int(request.query.get("days", "7"))))
+        except ValueError:
+            days = 7
+        report = await asyncio.to_thread(build_report, self.storage, self.baseline, days)
+        return web.json_response(report)
+
+    async def handle_api_report_send(self, request: web.Request) -> web.Response:
+        """Pushes the weekly digest to Home Assistant now (e.g. to preview it)."""
+        if self.digest_worker is None:
+            return web.json_response({"status": "error", "message": "Digest non configurato."}, status=503)
+        sent = await self.digest_worker.send()
+        return web.json_response({"status": "success" if sent else "error"}, status=200 if sent else 502)
+
+    async def handle_healthz(self, request: web.Request) -> web.Response:
+        """Liveness probe for Uptime Kuma: 200 when every critical loop reports in time, else 503."""
+        snap = self.health.snapshot()
+        return web.json_response(snap, status=200 if snap["status"] == "ok" else 503)
 
     async def handle_api_blocked_queries(self, request: web.Request) -> web.Response:
         """Returns recent blocked domains for user unbreak inspection."""

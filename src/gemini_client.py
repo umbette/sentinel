@@ -90,24 +90,40 @@ class GeminiClassifier:
 
     async def classify_domain(self, domain: str, client_ip: str, entropy: float, 
                               burst_count: int, is_dga: bool,
-                              device_name: str = "", device_category: str = "") -> DomainClassification:
+                              device_name: str = "", device_category: str = "",
+                              trigger: str = "", baseline_context: str = "") -> DomainClassification:
         """
         Classifies domain using Gemini API with timeout and robust heuristic fallback.
         """
         device_ctx = f"- Source Device: {device_name} ({device_category})" if device_name else f"- Source Client IP: {client_ip}"
+        triggers = []
+        if trigger:
+            triggers.append("First-ever destination for a device with a stable, learned profile"
+                            if trigger == "NEW_DESTINATION" else "Many new destinations today for a normally stable device")
+        if is_dga:
+            triggers.append("High-Entropy DGA")
+        elif burst_count and not trigger:
+            triggers.append("Velocity Beacon Burst")
+        baseline_ctx = f"\n- Behavioural baseline: {baseline_context}" if baseline_context else ""
+        baseline_rules = (
+            "\n- For a first-ever destination: a domain of the same vendor/ecosystem as the device's known profile "
+            "(firmware update, CDN or cloud of that manufacturer) is BENIGN; an unrelated third party contacted by a "
+            "fixed-function IoT device (camera, plug, speaker, TV, appliance) is SUSPICIOUS or worse."
+            if trigger else ""
+        )
         prompt = f"""You are a DNS threat intelligence and privacy auditor for a smart home network.
 Analyze the following flagged domain observed on the home network:
 - Target Domain: {domain}
 {device_ctx}
 - Shannon Entropy Score: {entropy}
 - Query Velocity: {burst_count} queries in last minute
-- Heuristic Trigger: {'High-Entropy DGA' if is_dga else 'Velocity Beacon Burst'}
+- Heuristic Trigger: {' + '.join(triggers) or 'Velocity Beacon Burst'}{baseline_ctx}
 
 Classification rules:
 - "BENIGN" (risk_score < 0.35): legitimate corporate VPN/ZTNA (e.g. Zscaler/GlobalProtect), Windows AD/LDAP/WPAD discovery, OS connectivity checks, CDN/streaming/update traffic, or normal work PC domains.
 - "TELEMETRY" (risk_score 0.40-0.65): genuine consumer privacy-invasive tracking, Smart TV ACR, ad SDKs, or device analytics.
 - "DGA_MALWARE" (risk_score >= 0.75): algorithmic C2 domains, malware beaconing, or phishing.
-- "SUSPICIOUS": unclear anomaly worth user review.
+- "SUSPICIOUS": unclear anomaly worth user review.{baseline_rules}
 
 Return JSON with:
 - classification: "TELEMETRY", "DGA_MALWARE", "BENIGN", or "SUSPICIOUS"
@@ -120,7 +136,7 @@ Return JSON with:
         if block_reason:
             self._budget_blocked_calls += 1
             logger.warning(f"Gemini quota/rate guard active ({block_reason}) for {domain}. Falling back to local heuristics.")
-            return self._heuristic_fallback(domain, client_ip, entropy, burst_count, is_dga)
+            return self._heuristic_fallback(domain, client_ip, entropy, burst_count, is_dga, trigger)
 
         self._call_timestamps.append(time.time())
         self._calls_today += 1
@@ -139,7 +155,7 @@ Return JSON with:
                 )
             else:
                 logger.warning(f"Gemini evaluation failed or timed out for {domain}: {type(e).__name__}: {e}. Falling back to local heuristics.")
-            return self._heuristic_fallback(domain, client_ip, entropy, burst_count, is_dga)
+            return self._heuristic_fallback(domain, client_ip, entropy, burst_count, is_dga, trigger)
 
     async def _call_gemini_api(self, prompt: str, domain: str, client_ip: str, is_dga: bool) -> DomainClassification:
         if not self._client:
@@ -170,8 +186,15 @@ Return JSON with:
         data = json.loads(response.text)
         return DomainClassification(**data)
 
-    def _heuristic_fallback(self, domain: str, client_ip: str, entropy: float, 
-                            burst_count: int, is_dga: bool) -> DomainClassification:
+    def _heuristic_fallback(self, domain: str, client_ip: str, entropy: float,
+                            burst_count: int, is_dga: bool, trigger: str = "") -> DomainClassification:
+        if trigger and not is_dga:
+            return DomainClassification(
+                classification="SUSPICIOUS",
+                risk_score=0.55,
+                summary="Destinazione mai contattata prima da questo dispositivo (valutazione AI non disponibile). Verificare se attesa.",
+                suggested_rule=f"||{domain}^$client={client_ip}",
+            )
         if is_dga:
             if entropy >= 4.20:
                 return DomainClassification(
