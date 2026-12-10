@@ -13,6 +13,7 @@ import datetime
 import ipaddress
 import logging
 from pathlib import Path
+import re
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -27,6 +28,8 @@ from src.heuristics import HeuristicsEngine
 from src.storage import StorageEngine
 
 logger = logging.getLogger("sentinel.audit")
+
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
 
 PUBLIC_DOH_BYPASS_DOMAINS: Set[str] = {
     "dns.google",
@@ -251,9 +254,15 @@ class NetworkAuditEngine:
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        clients = data.get("clients", []) + data.get(
-                            "auto_clients", []
-                        )
+                        # Persistent (named) clients carry their IPs/MACs in "ids"; auto clients in "ip".
+                        clients = []
+                        for pc in data.get("clients") or []:
+                            ids = [str(i).strip() for i in (pc.get("ids") or []) if i]
+                            pc_mac = next((i for i in ids if _MAC_RE.match(i)), "")
+                            for cid in ids:
+                                if cid != pc_mac:
+                                    clients.append({"ip": cid, "name": pc.get("name", ""), "mac": pc_mac})
+                        clients += data.get("auto_clients") or []
                         for c in clients:
                             ip = (c.get("ip") or "").strip()
                             if not ip:

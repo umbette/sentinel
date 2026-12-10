@@ -111,3 +111,46 @@ async def test_run_audit_end_to_end_scoring_and_report(audit_engine, temp_storag
     assert latest is not None
     assert latest["health_score"] == report["health_score"]
     assert latest["report"]["status_badge"] == report["status_badge"]
+
+
+class _FakeResp:
+    def __init__(self, payload):
+        self.status = 200
+        self._payload = payload
+
+    async def json(self):
+        return self._payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def get(self, url, **kwargs):
+        return _FakeResp(self.payload)
+
+
+@pytest.mark.asyncio
+async def test_audit_devices_names_from_persistent_adguard_clients(audit_engine, temp_storage):
+    # Named (persistent) AdGuard clients list addresses in "ids", not "ip": a device that never
+    # queries AdGuard must still get its name from them.
+    temp_storage.upsert_device(ip="192.168.1.161", mac="", hostname="192.168.1.161")
+    payload = {
+        "clients": [
+            {"name": "Console di casa", "ids": ["192.168.1.161", "02:00:00:00:00:61", "10.0.0.0/24", "tag-id"]},
+        ],
+        "auto_clients": [{"ip": "192.168.1.170", "name": "auto-host", "source": "ARP"}],
+    }
+    res = await audit_engine.audit_devices(session=_FakeSession(payload))
+    by_ip = {d["ip"]: d for d in res["devices"]}
+    assert by_ip["192.168.1.161"]["hostname"] == "Console di casa"
+    assert by_ip["192.168.1.161"]["mac"] == "02:00:00:00:00:61"
+    assert by_ip["192.168.1.170"]["hostname"] == "auto-host"
+    assert "10.0.0.0/24" not in by_ip and "tag-id" not in by_ip
+    assert "02:00:00:00:00:61" not in by_ip
