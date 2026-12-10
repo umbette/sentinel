@@ -3,8 +3,11 @@ import ipaddress
 import json
 import sqlite3
 import datetime
+import logging
 from contextlib import contextmanager
 from typing import Iterator, Optional, List, Dict, Any, Tuple
+
+logger = logging.getLogger("sentinel.storage")
 
 _GENERIC_HOSTNAMES = {"localhost", "unknown", "device", "dispositivo", "android-dhcp"}
 
@@ -25,6 +28,12 @@ def _is_meaningful_hostname(hostname: str, ip: str = "") -> bool:
         return False
     except ValueError:
         return True
+
+# A device whose DHCP address was handed to another device is "parked" under this pseudo-IP:
+# it keeps its name and approval status and is moved back to a real IP (MAC match in
+# upsert_device) when it shows up again. Parked rows are never returned by get_devices().
+PARKED_IP_PREFIX = "mac:"
+
 
 class StorageEngine:
     def __init__(self, db_path: str = "/app/data/hunter_decisions.db"):
@@ -323,6 +332,15 @@ class StorageEngine:
 
         with self._get_connection() as conn:
             existing = conn.execute("SELECT * FROM network_devices WHERE ip = ?", (ip,)).fetchone()
+            existing_mac = _normalize_mac(existing["mac"]) if existing else ""
+            if existing and norm_mac and existing_mac and existing_mac != norm_mac:
+                # The router gave this IP to another device: park the previous owner instead of letting
+                # the newcomer inherit its name, baseline identity and approval status.
+                parked_ip = f"{PARKED_IP_PREFIX}{existing_mac}"
+                conn.execute("DELETE FROM network_devices WHERE ip = ?", (parked_ip,))
+                conn.execute("UPDATE network_devices SET ip = ? WHERE ip = ?", (parked_ip, ip))
+                logger.info(f"IP {ip} moved from {existing_mac} to {norm_mac}: previous device parked until seen again")
+                existing = None
             if existing:
                 conn.execute("""
                 UPDATE network_devices 
@@ -425,10 +443,16 @@ class StorageEngine:
 
     def get_devices(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
+            parked = f"{PARKED_IP_PREFIX}%"
             if status:
-                rows = conn.execute("SELECT * FROM network_devices WHERE approval_status = ? ORDER BY last_seen DESC", (status,)).fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM network_devices WHERE approval_status = ? AND ip NOT LIKE ? ORDER BY last_seen DESC",
+                    (status, parked),
+                ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM network_devices ORDER BY last_seen DESC").fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM network_devices WHERE ip NOT LIKE ? ORDER BY last_seen DESC", (parked,)
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def get_device(self, ip: str) -> Optional[Dict[str, Any]]:

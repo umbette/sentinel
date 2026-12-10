@@ -54,3 +54,12 @@ def _no_real_reverse_dns(monkeypatch):
     monkeypatch.setattr(socket, "getnameinfo", _no_ptr)
     monkeypatch.setattr(socket, "gethostbyaddr", _no_ptr)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_arp_table(monkeypatch):
+    """The resolver reads the host's ARP cache: on a real LAN it would leak live MACs into tests."""
+    import src.device_resolver as resolver_mod
+
+    monkeypatch.setattr(resolver_mod, "_read_arp_mac_table", lambda *a, **k: {})
+    yield

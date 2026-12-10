@@ -133,15 +133,13 @@ class DeviceResolver:
         self._last_arp_fetch = 0.0
 
     def get_mac(self, client_ip: str) -> str:
-        """Returns known MAC address from AdGuard clients or local ARP table."""
-        mac = self._adguard_macs.get(client_ip, "")
-        if mac:
-            return mac
+        """Returns the MAC currently holding this IP: the live ARP table first (it follows DHCP
+        reassignments), then AdGuard clients (whose MACs may be configured, not observed)."""
         now = time.time()
         if (now - self._last_arp_fetch) > 30.0:
             self._arp_cache = _read_arp_mac_table()
             self._last_arp_fetch = now
-        return self._arp_cache.get(client_ip, "")
+        return self._arp_cache.get(client_ip, "") or self._adguard_macs.get(client_ip, "")
 
     def categorize_device(self, name_or_hostname: str) -> Tuple[str, str]:
         """Categorizes a device based on its name and returns (icon, device_type)."""
@@ -248,8 +246,10 @@ class DeviceResolver:
         if self.storage and hasattr(self.storage, "get_device"):
             try:
                 stored = self.storage.get_device(client_ip)
-                if stored and stored.get("hostname") and stored["hostname"] != client_ip:
-                    stored_mac = _normalize_mac(stored.get("mac")) or resolved_mac
+                stored_mac = _normalize_mac((stored or {}).get("mac"))
+                ip_reassigned = bool(stored_mac and resolved_mac and stored_mac != _normalize_mac(resolved_mac))
+                if stored and stored.get("hostname") and stored["hostname"] != client_ip and not ip_reassigned:
+                    stored_mac = stored_mac or resolved_mac
                     device = DeviceInfo(
                         ip=client_ip,
                         name=stored["hostname"],

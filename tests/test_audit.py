@@ -170,3 +170,40 @@ async def test_named_adguard_client_replaces_detected_name(audit_engine, temp_st
     assert by_ip["192.168.1.143"]["hostname"] == "Echo Dot 2"
     assert by_ip["192.168.1.143"]["category"] == "SMART_DEVICE"  # a specific category is kept
     assert by_ip["192.168.1.150"]["hostname"] == "Kitchen-Speaker.home"
+
+
+def test_reassigned_ip_parks_previous_device(temp_storage):
+    # Kindle and laptop swap DHCP addresses: neither may inherit the other's name or status.
+    temp_storage.upsert_device(ip="192.168.1.229", mac="02:00:00:00:00:01", hostname="Work laptop", category="COMPUTER")
+    temp_storage.set_device_status("192.168.1.229", "BLOCKED")
+    temp_storage.upsert_device(ip="192.168.1.230", mac="02:00:00:00:00:02", hostname="Kindle")
+
+    # The Kindle now answers on .229
+    is_new, rec = temp_storage.upsert_device(ip="192.168.1.229", mac="02:00:00:00:00:02", hostname="")
+    assert is_new is False
+    assert rec["hostname"] == "Kindle" and rec["mac"] == "02:00:00:00:00:02"
+    assert rec["approval_status"] == "APPROVED"
+    ips = {d["ip"] for d in temp_storage.get_devices()}
+    assert ips == {"192.168.1.229"}  # the laptop is parked, not listed
+
+    # The laptop reappears on .230 and gets its identity back, BLOCKED included
+    is_new, rec = temp_storage.upsert_device(ip="192.168.1.230", mac="02:00:00:00:00:01", hostname="")
+    assert is_new is False
+    assert rec["hostname"] == "Work laptop" and rec["approval_status"] == "BLOCKED"
+    assert {d["ip"] for d in temp_storage.get_devices()} == {"192.168.1.229", "192.168.1.230"}
+
+    # A never-seen MAC taking a known IP is a new device
+    is_new, rec = temp_storage.upsert_device(ip="192.168.1.230", mac="02:00:00:00:00:03", hostname="")
+    assert is_new is True and rec["hostname"] == ""
+
+
+@pytest.mark.asyncio
+async def test_resolver_ignores_stored_name_when_ip_changed_hands(temp_storage, monkeypatch):
+    import src.device_resolver as resolver_mod
+    from src.config import Settings
+    temp_storage.upsert_device(ip="192.168.1.229", mac="02:00:00:00:00:01", hostname="Work laptop")
+    monkeypatch.setattr(resolver_mod, "_read_arp_mac_table", lambda *a, **k: {"192.168.1.229": "02:00:00:00:00:02"})
+    resolver = resolver_mod.DeviceResolver(Settings(), storage=temp_storage)
+    dev = await resolver.resolve("192.168.1.229", None)
+    assert dev.name != "Work laptop"
+    assert dev.mac == "02:00:00:00:00:02"

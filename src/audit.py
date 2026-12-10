@@ -280,7 +280,7 @@ class NetworkAuditEngine:
                             except ValueError:
                                 continue
                             name = c.get("name", "")
-                            mac = c.get("mac", "") or self.resolver.get_mac(ip)
+                            mac = self.resolver.get_mac(ip) or c.get("mac", "")  # observed MAC first: configured ones can be stale
                             icon, cat = self.resolver.categorize_device(name or ip)
                             self.storage.upsert_device(
                                 ip=ip,
