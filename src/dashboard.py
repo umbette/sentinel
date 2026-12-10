@@ -829,7 +829,42 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let currentShieldsData = [];
     let activeFilter = 'ALL';
     let activeModalShieldId = null;
-    const _dashApiKey = new URLSearchParams(window.location.search).get('api_key') || '';
+    // API key: taken once from ?api_key=..., kept in this browser and removed from the URL
+    // (so it does not linger in history or bookmarks); asked for on the first 401.
+    const _KEY_STORE = 'sentinel_api_key';
+    let _dashApiKey = '';
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('api_key');
+      if (fromUrl) {
+        localStorage.setItem(_KEY_STORE, fromUrl);
+        params.delete('api_key');
+        const qs = params.toString();
+        history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash);
+      }
+      _dashApiKey = localStorage.getItem(_KEY_STORE) || '';
+    } catch (e) {
+      _dashApiKey = new URLSearchParams(window.location.search).get('api_key') || '';
+    }
+    let _keyPrompt = null;
+    let _keyDeclined = false;
+
+    function askApiKey() {
+      if (_keyDeclined) return Promise.resolve('');
+      if (!_keyPrompt) {
+        _keyPrompt = Promise.resolve().then(() => {
+          const k = (window.prompt('Chiave API della dashboard Sentinel:') || '').trim();
+          if (k) {
+            _dashApiKey = k;
+            try { localStorage.setItem(_KEY_STORE, k); } catch (e) {}
+          } else {
+            _keyDeclined = true;  // cancelled: do not nag on every refresh until reload
+          }
+          return k;
+        }).finally(() => { setTimeout(() => { _keyPrompt = null; }, 1000); });
+      }
+      return _keyPrompt;
+    }
 
     function escHtml(v) {
       return String(v ?? '')
@@ -840,11 +875,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .replace(/'/g, '&#39;');
     }
 
-    function apiFetch(relPath, opts = {}) {
+    async function apiFetch(relPath, opts = {}, retried = false) {
       const clean = relPath.startsWith('./') ? relPath : ('./' + relPath.replace(/^[/]+/, ''));
       const headers = Object.assign({}, opts.headers || {});
       if (_dashApiKey) headers['X-API-Key'] = _dashApiKey;
-      return fetch(clean, Object.assign({}, opts, { headers }));
+      const res = await fetch(clean, Object.assign({}, opts, { headers }));
+      if (res.status === 401 && !retried) {
+        const k = await askApiKey();
+        if (k) return apiFetch(relPath, opts, true);
+      }
+      return res;
     }
 
     async function updateDashboard() {

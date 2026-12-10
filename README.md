@@ -184,6 +184,8 @@ Check the installation (AdGuard credentials, querylog settings, Home Assistant t
 docker exec sentinel python -m src.doctor
 ```
 
+Dashboard access: set `SENTINEL_API_KEY` in `.env` (strongly recommended, otherwise any LAN client can change rules). Open the dashboard once as `http://<host>:8087/?api_key=<key>`: the browser stores the key and removes it from the address bar; if it is missing, the page asks for it.
+
 Monitoring: `GET /healthz` returns `200` while the AdGuard ingestion loop is alive and `503` when it stalls (used by the container `HEALTHCHECK`; point Uptime Kuma at it).
 Evaluate the baseline on your own history (read-only): `PYTHONPATH=. python scripts/evaluate_baseline.py --replay-days 7`.
 
