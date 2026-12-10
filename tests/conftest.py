@@ -41,3 +41,16 @@ def _block_live_local_services(monkeypatch):
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", guarded)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_reverse_dns(monkeypatch):
+    """PTR lookups depend on the machine's network (CI runners answer with cloud hostnames)."""
+    import socket
+
+    def _no_ptr(*args, **kwargs):
+        raise socket.herror(1, "reverse DNS disabled in tests")
+
+    monkeypatch.setattr(socket, "getnameinfo", _no_ptr)
+    monkeypatch.setattr(socket, "gethostbyaddr", _no_ptr)
+    yield

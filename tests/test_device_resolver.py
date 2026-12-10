@@ -114,10 +114,12 @@ async def test_resolve_with_reverse_ptr(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_resolve_handles_null_adguard_response():
+async def test_resolve_handles_null_adguard_response(monkeypatch):
     """AdGuard Home API may return null for clients/auto_clients."""
     settings = Settings()
     resolver = DeviceResolver(settings)
+    # No PTR record: CI runners resolve private IPs to their own cloud hostnames
+    monkeypatch.setattr(resolver, "_reverse_ptr_lookup", AsyncMock(return_value=None))
 
     mock_session = MagicMock()
     mock_resp = AsyncMock()
