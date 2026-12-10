@@ -30,6 +30,11 @@ DYNAMIC = "DYNAMIC"
 NEW_DESTINATION = "NEW_DESTINATION"
 PROFILE_DRIFT = "PROFILE_DRIFT"
 
+# Phones, tablets and computers contact new services every day, but when they use AdGuard only
+# occasionally (Wi-Fi off, Private DNS, corporate VPN) their learned profile stays small and they
+# would look "stable". Measured on the reference network: one phone = 7 bogus events per week.
+GENERAL_PURPOSE_CATEGORIES = frozenset({"MOBILE", "COMPUTER", "YOUTH_DEVICE"})
+
 
 def device_key_for(client_ip: str, device_record: Optional[Dict[str, object]]) -> str:
     """Stable identity of a device for its baseline: MAC when known (survives DHCP changes), else IP."""
@@ -146,6 +151,18 @@ class DeviceBaseline:
         kind = NEW_DESTINATION if prof.alerts_today <= self.max_alerts_per_day else PROFILE_DRIFT
         sample = sorted(d for d in known if d != apex)[:8]
         return BaselineEvent(kind, device_key, apex, len(known) - 1, sample)
+
+    def exclude(self, device_key: str, reason: str = "general-purpose device") -> bool:
+        """Marks a device as not profiled (DYNAMIC). Returns True when its status changed."""
+        if not self.enabled or not device_key:
+            return False
+        prof = self._load(device_key, time.time())
+        if prof.status == DYNAMIC:
+            return False
+        prof.status = DYNAMIC
+        self._persist(device_key, prof)
+        logger.info(f"Baseline {device_key}: {reason} → DYNAMIC (not monitored).")
+        return True
 
     def learn(self, device_key: str, apex: str, first_seen: float) -> None:
         """Bootstrap helper: adds a historical destination without alerting (keeps the earliest start)."""

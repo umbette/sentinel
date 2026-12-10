@@ -23,7 +23,8 @@ import aiohttp
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.adguard_rules import AdGuardRuleManager, is_valid_hostname  # noqa: E402
-from src.baseline import DeviceBaseline, device_key_for  # noqa: E402
+from src.baseline import GENERAL_PURPOSE_CATEGORIES, DeviceBaseline, device_key_for  # noqa: E402
+from src.device_resolver import DeviceResolver  # noqa: E402
 from src.config import Settings  # noqa: E402
 from src.heuristics import HeuristicsEngine  # noqa: E402
 from src.ingestion import is_lan_client, parse_querylog_time  # noqa: E402
@@ -35,7 +36,7 @@ def read_devices(db_path: str):
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        return [dict(r) for r in conn.execute("SELECT ip, mac, hostname FROM network_devices")]
+        return [dict(r) for r in conn.execute("SELECT ip, mac, hostname, category FROM network_devices")]
     finally:
         conn.close()
 
@@ -72,6 +73,7 @@ async def evaluate(args) -> int:
     heuristics = HeuristicsEngine(trusted_domains=set(settings.heuristics.trusted_domains))
     headers = AdGuardRuleManager(settings)._headers()
     devices = [d for d in read_devices(args.db) if is_lan_client(d.get("ip") or "")]
+    resolver = DeviceResolver(settings)
     split = time.time() - args.replay_days * 86400
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -93,6 +95,10 @@ async def evaluate(args) -> int:
                         bl.learn(key, apex, ts)
                 replay[key] = (dev.get("hostname") or dev["ip"], [r for r in rows if r[0] >= split])
         bl.finalize(now=split)
+        for dev in devices:  # same rule as the daemon: phones, tablets, computers are never profiled
+            category = dev.get("category") or ""
+            if category in GENERAL_PURPOSE_CATEGORIES or resolver.categorize_device(dev.get("hostname") or "")[1] in GENERAL_PURPOSE_CATEGORIES:
+                bl.exclude(device_key_for(dev["ip"], dev))
 
         total = 0
         for key, (name, rows) in replay.items():

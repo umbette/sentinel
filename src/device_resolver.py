@@ -54,7 +54,7 @@ DEVICE_KEYWORDS = [
     # Kids & Youth Devices (Tablets, Study, School laptops)
     (["kid", "kids", "teen", "bambino", "scuola", "school", "classroom", "fire-kids", "kurio"], "🧒", "YOUTH_DEVICE"),
     # Mobile & Tablets
-    (["iphone", "ipad", "android", "galaxy", "pixel", "xiaomi", "redmi", "poco", "oppo", "huawei", "oneplus", "realme", "motorola", "phone"], "📱", "MOBILE"),
+    (["iphone", "ipad", "android", "galaxy", "pixel", "xiaomi", "redmi", "poco", "oppo", "huawei", "oneplus", "realme", "motorola", "phone", "tablet", "tab"], "📱", "MOBILE"),
     # Gaming Consoles (Nintendo Switch, PS5, Xbox, Steam Deck)
     (["switch", "nintendo", "playstation", "ps5", "ps4", "ps3", "xbox", "steamdeck", "steam-deck"], "🎮", "GAMING_CONSOLE"),
     # Robot Vacuums (Roborock, Dreame, Ecovacs, Roomba)

@@ -280,3 +280,51 @@ async def test_bootstrap_seeds_profiles_from_querylog(temp_storage):
     assert temp_storage.get_checkpoint("baseline_bootstrapped")
     url = session.get.call_args.args[0]
     assert "search=192.168.1.50" in url
+
+
+def test_exclude_marks_device_dynamic_once(temp_storage):
+    bl = DeviceBaseline(temp_storage, learning_days=1)
+    bl.observe("PHONE", "a.com", now=T0)
+    bl.observe("PHONE", "a.com", now=T0 + 2 * DAY)  # graduates STABLE
+    assert bl.summary("PHONE")["status"] == STABLE
+    assert bl.exclude("PHONE") is True
+    assert bl.exclude("PHONE") is False
+    assert bl.observe("PHONE", "brand-new.com", now=T0 + 3 * DAY) is None
+    assert bl.summary("PHONE")["status"] == DYNAMIC
+
+
+@pytest.mark.asyncio
+async def test_general_purpose_devices_are_never_profiled(temp_storage):
+    # A phone that rarely uses AdGuard has a tiny profile and would look "stable": it must be excluded
+    temp_storage.upsert_device(ip="192.168.1.60", mac="AA:00:00:00:00:60", hostname="POCO-X7-Pro.home", category="DEVICE")
+    bl = DeviceBaseline(temp_storage, learning_days=1)
+    for apex in ("xiaomi.com", "google.com"):
+        bl.learn("AA:00:00:00:00:60", apex, first_seen=T0 - 10 * DAY)
+    bl.finalize(now=T0)
+    assert bl.summary("AA:00:00:00:00:60")["status"] == STABLE
+
+    worker, gemini, _ = _worker(
+        temp_storage,
+        DomainClassification(classification="TELEMETRY", risk_score=0.5, summary="x", suggested_rule=""),
+        bl,
+    )
+    from src.device_resolver import DeviceResolver
+    worker.dispatcher.device_resolver.categorize_device = DeviceResolver(Settings()).categorize_device
+    worker._exclude_general_purpose_devices()  # startup sweep, hostname-based (stored category is stale)
+    assert bl.summary("AA:00:00:00:00:60")["status"] == DYNAMIC
+    temp_storage.set_checkpoint("last_query_time", _iso(T0 - 1))
+    await worker._process_entries([_entry(T0 + 60, "www.linkedin.com", client="192.168.1.60")])
+    gemini.classify_domain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_phone_is_excluded_on_first_sight(temp_storage):
+    bl = DeviceBaseline(temp_storage, learning_days=7)
+    worker, _, dispatcher = _worker(temp_storage, None, bl)
+    dispatcher.device_resolver.resolve = AsyncMock(return_value=DeviceInfo(
+        ip="192.168.1.61", name="Galaxy-S24", icon="📱", device_type="MOBILE",
+        display_name="📱 Galaxy-S24 (192.168.1.61)", mac="AA:00:00:00:00:61",
+    ))
+    temp_storage.set_checkpoint("last_query_time", _iso(T0 - 1))
+    await worker._process_entries([_entry(T0, "www.example.com", client="192.168.1.61")])
+    assert bl.summary("AA:00:00:00:00:61")["status"] == DYNAMIC

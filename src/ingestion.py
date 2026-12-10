@@ -22,7 +22,13 @@ from src.crypto_shield import (
 from src.adguard_rules import is_valid_hostname, quarantine_rule
 from src.device_shield import evaluate_device_shield, is_shield_active
 from src.ip_intel import ThreatIPIndex, extract_answer_ips
-from src.baseline import DeviceBaseline, NEW_DESTINATION, PROFILE_DRIFT, device_key_for
+from src.baseline import (
+    GENERAL_PURPOSE_CATEGORIES,
+    DeviceBaseline,
+    NEW_DESTINATION,
+    PROFILE_DRIFT,
+    device_key_for,
+)
 from src.health import health as default_health
 
 logger = logging.getLogger("sentinel.ingestion")
@@ -149,6 +155,11 @@ class IngestionWorker:
 
         last_cleanup = datetime.datetime.now(datetime.timezone.utc)
 
+        try:
+            self._exclude_general_purpose_devices()
+        except Exception as exc:
+            logger.warning(f"Could not classify devices for the baseline: {exc}")
+
         baseline_cfg = getattr(self.settings, "baseline", None)
         if (
             self.baseline is not None
@@ -231,6 +242,29 @@ class IngestionWorker:
                 f"Querylog backlog exceeds {MAX_QUERYLOG_PAGES * batch_limit} entries per poll; oldest entries skipped."
             )
         return collected
+
+    def _is_general_purpose(self, device_record: Optional[Dict[str, Any]]) -> bool:
+        """Phone / tablet / computer, from the stored category or (stored labels may be stale) the hostname."""
+        record = device_record or {}
+        if (record.get("category") or "") in GENERAL_PURPOSE_CATEGORIES:
+            return True
+        resolver = getattr(self.dispatcher, "device_resolver", None)
+        hostname = record.get("hostname") or ""
+        if resolver is None or not hostname or not hasattr(resolver, "categorize_device"):
+            return False
+        try:
+            return resolver.categorize_device(hostname)[1] in GENERAL_PURPOSE_CATEGORIES
+        except Exception:
+            return False
+
+    def _exclude_general_purpose_devices(self) -> None:
+        """Startup sweep: general-purpose devices are never profiled (see GENERAL_PURPOSE_CATEGORIES)."""
+        if self.baseline is None or not self.baseline.enabled:
+            return
+        for device in self.storage.get_devices():
+            ip = device.get("ip") or ""
+            if is_lan_client(ip) and self._is_general_purpose(device):
+                self.baseline.exclude(device_key_for(ip, device), f"general-purpose device ({device.get('hostname') or ip})")
 
     async def bootstrap_baseline(self, auth: aiohttp.BasicAuth, base_url: str) -> int:
         """
@@ -477,7 +511,11 @@ class IngestionWorker:
                 public_apex = self.heuristics.get_public_apex(domain)
                 if public_apex:
                     cached = self._device_seen.get(client_ip)
-                    key = device_key_for(client_ip, cached[1] if cached else None)
+                    record = cached[1] if cached else None
+                    key = device_key_for(client_ip, record)
+                    if dev_info is not None and self._is_general_purpose(record):
+                        # dev_info set = the device record was just refreshed (at most once a minute)
+                        self.baseline.exclude(key, f"general-purpose device ({(record or {}).get('hostname') or client_ip})")
                     baseline_event = self.baseline.observe(key, public_apex, now=t_dt.timestamp())
                     if baseline_event is not None and self.heuristics.is_known_benign(public_apex):
                         baseline_event = None  # universal CDNs / platforms: learned, never reported
