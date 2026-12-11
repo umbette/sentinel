@@ -414,7 +414,8 @@
     ],
     "officialDomains": [
       "metamask.io",
-      "metamask.zendesk.com"
+      "metamask.zendesk.com",
+      "metamask.github.io"
     ],
     "core_crypto": true
   },

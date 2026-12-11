@@ -129,3 +129,13 @@ def test_local_private_vault_loaded_if_present():
         assert loaded is True
         # Verify that loaded brands are active and protected
         assert len(PROTECTED_CRYPTO_BRANDS) > len(DEFAULT_PROTECTED_CRYPTO_BRANDS)
+
+
+def test_metamask_github_pages_is_official_but_lookalikes_are_not():
+    # The MetaMask extension loads its hardware-wallet bridge and phishing-warning
+    # page from the MetaMask organisation's GitHub Pages site.
+    reset_to_defaults()
+    assert evaluate_crypto_financial_threat("metamask.github.io") is None
+    # Anyone else's GitHub Pages site using the name is still a clone.
+    lookalike = evaluate_crypto_financial_threat("metamask-wallet.github.io")
+    assert lookalike is not None and lookalike.threat_type == "DAPP_CLONE"

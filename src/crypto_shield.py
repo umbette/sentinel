@@ -39,7 +39,7 @@ class CryptoThreatMatch:
 _FALLBACK_PROTECTED_CRYPTO_BRANDS: Dict[str, Dict] = {
     "metamask": {
         "displayName": "MetaMask",
-        "officialDomains": ["metamask.io", "metamask.zendesk.com"],
+        "officialDomains": ["metamask.io", "metamask.zendesk.com", "metamask.github.io"],
         "keywords": ["metamask"]
     },
     "phantom": {
