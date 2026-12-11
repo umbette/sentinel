@@ -106,6 +106,13 @@ class AccessMonitorConfig(BaseModel):
     caddy_log_path: str = "/host_logs/caddy/access.log"
     alert_on_external_ssh_success: bool = True
 
+class GuardedAllowConfig(BaseModel):
+    """Domains unblocked for one app, watched for use outside that app (see src/guarded_allow.py).
+    The rules file is private: keep it in the data directory, never in this repository."""
+    enabled: bool = True
+    rules_file: str = "/app/data/guarded_allow.yaml"
+
+
 class Settings(BaseSettings):
     adguard: AdGuardConfig = Field(default_factory=AdGuardConfig)
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
@@ -118,6 +125,7 @@ class Settings(BaseSettings):
     access_monitor: AccessMonitorConfig = Field(default_factory=AccessMonitorConfig)
     baseline: BaselineConfig = Field(default_factory=BaselineConfig)
     report: ReportConfig = Field(default_factory=ReportConfig)
+    guarded_allow: GuardedAllowConfig = Field(default_factory=GuardedAllowConfig)
 
     @classmethod
     def load(cls, config_path: str = "/app/config.yaml") -> "Settings":

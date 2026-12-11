@@ -1,0 +1,13 @@
+# Copy to data/guarded_allow.yaml (private: it names your devices and the services you use).
+# Sentinel alerts when a domain you unblocked for one app is used by another device, or with no
+# query to that app's own domains in the last window_minutes. It never blocks anything.
+rules:
+  - name: "DeFi lending app"
+    domains:            # what you allowlisted in AdGuard, e.g. @@||polygon.drpc.org^$client=192.168.1.50
+      - polygon.drpc.org
+    context:            # domains that prove the app (or its wallet) is in use
+      - app.example-defi.com
+      - metamask.io
+    clients:
+      - 192.168.1.50
+    window_minutes: 15

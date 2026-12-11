@@ -64,3 +64,9 @@ admission:
 audit:
   enabled: true
   retrospective_hours: 48
+
+# Domains unblocked for one app (e.g. blockchain RPC nodes), watched for use outside that app.
+# Rules live in a private file: see guarded_allow.example.yaml.
+guarded_allow:
+  enabled: true
+  rules_file: "/app/data/guarded_allow.yaml"

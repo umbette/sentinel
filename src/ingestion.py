@@ -29,6 +29,7 @@ from src.baseline import (
     PROFILE_DRIFT,
     device_key_for,
 )
+from src.guarded_allow import UNEXPECTED_CLIENT, GuardedAlert, GuardedAllowMonitor
 from src.health import health as default_health
 
 logger = logging.getLogger("sentinel.ingestion")
@@ -88,7 +89,8 @@ class IngestionWorker:
                  heuristics: HeuristicsEngine, gemini: GeminiClassifier, 
                  dispatcher: Dispatcher,
                  ip_intel: Optional[ThreatIPIndex] = None,
-                 baseline: Optional[DeviceBaseline] = None):
+                 baseline: Optional[DeviceBaseline] = None,
+                 guarded: Optional[GuardedAllowMonitor] = None):
         self.settings = settings
         self.storage = storage
         self.heuristics = heuristics
@@ -96,6 +98,7 @@ class IngestionWorker:
         self.dispatcher = dispatcher
         self.ip_intel = ip_intel or ThreatIPIndex()
         self.baseline = baseline
+        self.guarded = guarded
         self.health = default_health
         self._running = False
         # In-memory recent notification cache: domain -> timestamp to avoid alert storm
@@ -436,9 +439,39 @@ class IngestionWorker:
                 key = (day, client_ip, self.heuristics.get_apex(name))
                 blocked_apex[key] = blocked_apex.get(key, 0) + 1
 
+    async def _send_guarded_alert(self, alert: "GuardedAlert") -> None:
+        if not is_valid_hostname(alert.domain):
+            return
+        cached = self._device_seen.get(alert.client_ip)
+        device = ((cached[1] if cached else None) or self.storage.get_device(alert.client_ip) or {}).get("hostname") or alert.client_ip
+        if alert.kind == UNEXPECTED_CLIENT:
+            why = (f"{device} ({alert.client_ip}) ha contattato {alert.domain}, sbloccato solo per l'app "
+                   f"\"{alert.rule}\" su altri dispositivi (le liste di sicurezza lo bloccano per questo dispositivo).")
+        else:
+            why = (f"{device} ({alert.client_ip}) ha usato {alert.domain}, sbloccato per l'app \"{alert.rule}\", "
+                   f"senza che l'app fosse in uso. È il comportamento di malware che scaricano codice da nodi pubblici: "
+                   f"se non stavi usando l'app, togli l'eccezione da AdGuard e controlla il dispositivo.")
+        logger.warning(f"🛡️ GUARDED ALLOWLIST ({alert.kind}): {alert.domain} from {alert.client_ip} [{alert.rule}]")
+        safe_id = re.sub(r"[^a-z0-9_]", "_", f"{alert.rule}_{alert.client_ip}_{alert.kind}".lower())
+        await self.dispatcher.send_security_alert(
+            title="🛡️ Eccezione sorvegliata usata in modo anomalo",
+            message=why,
+            markdown_message=f"### 🛡️ Eccezione sorvegliata\n\n{why}",
+            tag="sentinel_guarded_allow",
+            notification_id=f"sentinel_guarded_{safe_id}"[:120],
+        )
+
     async def _analyse_entries(self, valid_entries, traffic, blocked_apex) -> None:
         for t_dt, entry in valid_entries:
             self._count_traffic(t_dt, entry, traffic, blocked_apex)
+
+            # Guarded allowlist sees every query, allowlisted ones included (that is what it watches)
+            if self.guarded is not None and self.guarded.enabled:
+                g_alert = self.guarded.observe(
+                    t_dt.timestamp(), entry.get("client", ""), (entry.get("question") or {}).get("name", "")
+                )
+                if g_alert is not None:
+                    await self._send_guarded_alert(g_alert)
 
             # Only inspect queries that weren't already blocked by static lists
             reason = entry.get("reason", "")
