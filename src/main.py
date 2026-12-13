@@ -13,6 +13,7 @@ from src.dispatcher import Dispatcher
 from src.ingestion import IngestionWorker
 from src.baseline import DeviceBaseline
 from src.guarded_allow import GuardedAllowMonitor, load_rules
+from src.alert_exemptions import load_exemptions
 from src.report import WeeklyDigestWorker
 from src.device_resolver import DeviceResolver
 from src.dashboard import SentinelDashboard
@@ -96,9 +97,15 @@ async def main():
     guarded_rules = load_rules(settings.guarded_allow.rules_file) if settings.guarded_allow.enabled else []
     if guarded_rules:
         logger.info(f"Guarded allowlist: watching {sum(len(r.domains) for r in guarded_rules)} domains in {len(guarded_rules)} rule(s).")
+    exemptions = (
+        load_exemptions(settings.alert_exemptions.exemptions_file) if settings.alert_exemptions.enabled else []
+    )
+    if exemptions:
+        logger.info(f"Alert exemptions: {len(exemptions)} loaded.")
     ingestion = IngestionWorker(
         settings, storage, heuristics, gemini, dispatcher, baseline=baseline,
         guarded=GuardedAllowMonitor(guarded_rules),
+        exemptions=exemptions,
     )
     audit_engine = NetworkAuditEngine(
         settings, storage, resolver, heuristics=heuristics, adguard_rules=dispatcher.adguard_rules

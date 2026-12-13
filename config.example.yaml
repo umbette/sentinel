@@ -70,3 +70,9 @@ audit:
 guarded_allow:
   enabled: true
   rules_file: "/app/data/guarded_allow.yaml"
+
+# Device-shield alerts one device triggers on purpose (e.g. a torrent streaming app on a TV).
+# Exemptions live in a private file: see alert_exemptions.example.yaml.
+alert_exemptions:
+  enabled: true
+  exemptions_file: "/app/data/alert_exemptions.yaml"

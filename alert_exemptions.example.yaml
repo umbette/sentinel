@@ -1,0 +1,14 @@
+# Copy to data/alert_exemptions.yaml (private: it names your devices and the apps you run).
+# Silences device-shield alerts a device triggers on purpose. Only the listed domains on the
+# listed devices go quiet: other devices, and other flagged domains on the same device, still
+# alert. Nothing is blocked or unblocked by this file.
+exemptions:
+  - name: "Torrent streaming app on the living-room TV"
+    clients:
+      - 192.168.1.50
+    domains:            # a domain also covers its subdomains
+      - opentrackr.org
+      - stealth.si
+      - torrent.eu.org
+      - openbittorrent.com
+      - retracker.net

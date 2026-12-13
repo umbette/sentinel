@@ -113,6 +113,13 @@ class GuardedAllowConfig(BaseModel):
     rules_file: str = "/app/data/guarded_allow.yaml"
 
 
+class AlertExemptionsConfig(BaseModel):
+    """Device-shield alerts one device triggers on purpose (see src/alert_exemptions.py).
+    The exemptions file is private: keep it in the data directory, never in this repository."""
+    enabled: bool = True
+    exemptions_file: str = "/app/data/alert_exemptions.yaml"
+
+
 class Settings(BaseSettings):
     adguard: AdGuardConfig = Field(default_factory=AdGuardConfig)
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
@@ -126,6 +133,7 @@ class Settings(BaseSettings):
     baseline: BaselineConfig = Field(default_factory=BaselineConfig)
     report: ReportConfig = Field(default_factory=ReportConfig)
     guarded_allow: GuardedAllowConfig = Field(default_factory=GuardedAllowConfig)
+    alert_exemptions: AlertExemptionsConfig = Field(default_factory=AlertExemptionsConfig)
 
     @classmethod
     def load(cls, config_path: str = "/app/config.yaml") -> "Settings":

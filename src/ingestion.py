@@ -30,6 +30,7 @@ from src.baseline import (
     device_key_for,
 )
 from src.guarded_allow import UNEXPECTED_CLIENT, GuardedAlert, GuardedAllowMonitor
+from src.alert_exemptions import AlertExemption, find_exemption
 from src.health import health as default_health
 
 logger = logging.getLogger("sentinel.ingestion")
@@ -90,7 +91,8 @@ class IngestionWorker:
                  dispatcher: Dispatcher,
                  ip_intel: Optional[ThreatIPIndex] = None,
                  baseline: Optional[DeviceBaseline] = None,
-                 guarded: Optional[GuardedAllowMonitor] = None):
+                 guarded: Optional[GuardedAllowMonitor] = None,
+                 exemptions: Optional[List[AlertExemption]] = None):
         self.settings = settings
         self.storage = storage
         self.heuristics = heuristics
@@ -99,6 +101,7 @@ class IngestionWorker:
         self.ip_intel = ip_intel or ThreatIPIndex()
         self.baseline = baseline
         self.guarded = guarded
+        self.exemptions: List[AlertExemption] = exemptions or []
         self.health = default_health
         self._running = False
         # In-memory recent notification cache: domain -> timestamp to avoid alert storm
@@ -617,6 +620,10 @@ class IngestionWorker:
             # 4. Check Specialized Device Privacy & Diagnostic Shields
             device_match = evaluate_device_shield(domain)
             if device_match:
+                exemption = find_exemption(self.exemptions, client_ip, domain)
+                if exemption is not None:
+                    logger.debug(f"Device Shield alert silenced: {domain} from {client_ip} [{exemption.name}]")
+                    continue
                 now_ts = datetime.datetime.now().timestamp()
                 if (now_ts - self._notified_cache.get(domain, 0)) >= 600 and self._shield_alert_allowed(domain, client_ip, "device"):
                     self._notified_cache[domain] = now_ts
