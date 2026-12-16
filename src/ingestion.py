@@ -31,6 +31,7 @@ from src.baseline import (
 )
 from src.guarded_allow import UNEXPECTED_CLIENT, GuardedAlert, GuardedAllowMonitor
 from src.alert_exemptions import AlertExemption, find_exemption
+from src.breach_watch import BreachWatch
 from src.health import health as default_health
 
 logger = logging.getLogger("sentinel.ingestion")
@@ -92,7 +93,8 @@ class IngestionWorker:
                  ip_intel: Optional[ThreatIPIndex] = None,
                  baseline: Optional[DeviceBaseline] = None,
                  guarded: Optional[GuardedAllowMonitor] = None,
-                 exemptions: Optional[List[AlertExemption]] = None):
+                 exemptions: Optional[List[AlertExemption]] = None,
+                 breach_watch: Optional[BreachWatch] = None):
         self.settings = settings
         self.storage = storage
         self.heuristics = heuristics
@@ -102,6 +104,7 @@ class IngestionWorker:
         self.baseline = baseline
         self.guarded = guarded
         self.exemptions: List[AlertExemption] = exemptions or []
+        self.breach_watch = breach_watch or BreachWatch()
         self.health = default_health
         self._running = False
         # In-memory recent notification cache: domain -> timestamp to avoid alert storm
@@ -582,6 +585,26 @@ class IngestionWorker:
                         classification="STERILE_CHAMBER_BLOCK",
                         summary=f"🔒 {sterile_reason}",
                         suggested_rule=f"||{domain}^$client={client_ip}"
+                    )
+                continue
+
+            # 1.7 Lookalikes of services that recently leaked the user's data (targeted phishing)
+            breach_match = self.breach_watch.check(domain)
+            if breach_match:
+                if self._shield_alert_allowed(domain, client_ip, "breach"):
+                    logger.warning(
+                        f"🎣 BREACH LOOKALIKE: {domain} from {client_ip} imitates {breach_match.service}"
+                    )
+                    await self.dispatcher.send_mobile_alert(
+                        domain=domain,
+                        client_ip=client_ip,
+                        classification="BREACH_PHISHING",
+                        summary=(
+                            f"🎣 Possibile truffa dopo la violazione dei dati di {breach_match.service} "
+                            f"(dal {breach_match.since.strftime('%d/%m/%Y')}): {domain} usa il suo nome ma non è "
+                            f"un suo dominio ufficiale. Non inserire dati né pagare: apri il sito ufficiale a mano."
+                        ),
+                        suggested_rule=f"||{domain}^",
                     )
                 continue
 

@@ -120,6 +120,13 @@ class AlertExemptionsConfig(BaseModel):
     exemptions_file: str = "/app/data/alert_exemptions.yaml"
 
 
+class BreachWatchConfig(BaseModel):
+    """Services that leaked your data, watched for lookalike phishing (see src/breach_watch.py).
+    The services file is private: keep it in the data directory, never in this repository."""
+    enabled: bool = True
+    services_file: str = "/app/data/breach_watch.yaml"
+
+
 class Settings(BaseSettings):
     adguard: AdGuardConfig = Field(default_factory=AdGuardConfig)
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
@@ -134,6 +141,7 @@ class Settings(BaseSettings):
     report: ReportConfig = Field(default_factory=ReportConfig)
     guarded_allow: GuardedAllowConfig = Field(default_factory=GuardedAllowConfig)
     alert_exemptions: AlertExemptionsConfig = Field(default_factory=AlertExemptionsConfig)
+    breach_watch: BreachWatchConfig = Field(default_factory=BreachWatchConfig)
 
     @classmethod
     def load(cls, config_path: str = "/app/config.yaml") -> "Settings":

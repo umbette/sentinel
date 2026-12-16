@@ -76,3 +76,9 @@ guarded_allow:
 alert_exemptions:
   enabled: true
   exemptions_file: "/app/data/alert_exemptions.yaml"
+
+# Services that leaked your data: their lookalikes are flagged for a while after the breach.
+# Services live in a private file: see breach_watch.example.yaml.
+breach_watch:
+  enabled: true
+  services_file: "/app/data/breach_watch.yaml"

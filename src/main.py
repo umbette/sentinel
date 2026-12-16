@@ -14,6 +14,7 @@ from src.ingestion import IngestionWorker
 from src.baseline import DeviceBaseline
 from src.guarded_allow import GuardedAllowMonitor, load_rules
 from src.alert_exemptions import load_exemptions
+from src.breach_watch import BreachWatch, load_services
 from src.report import WeeklyDigestWorker
 from src.device_resolver import DeviceResolver
 from src.dashboard import SentinelDashboard
@@ -102,10 +103,17 @@ async def main():
     )
     if exemptions:
         logger.info(f"Alert exemptions: {len(exemptions)} loaded.")
+    breach_watch = BreachWatch(
+        load_services(settings.breach_watch.services_file) if settings.breach_watch.enabled else []
+    )
+    if breach_watch.services:
+        active = breach_watch.active()
+        logger.info(f"Breach watch: {len(active)} of {len(breach_watch.services)} service(s) in their watch window.")
     ingestion = IngestionWorker(
         settings, storage, heuristics, gemini, dispatcher, baseline=baseline,
         guarded=GuardedAllowMonitor(guarded_rules),
         exemptions=exemptions,
+        breach_watch=breach_watch,
     )
     audit_engine = NetworkAuditEngine(
         settings, storage, resolver, heuristics=heuristics, adguard_rules=dispatcher.adguard_rules

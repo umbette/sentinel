@@ -1,0 +1,14 @@
+# Copy to data/breach_watch.yaml (private: it says which services you use).
+# After a service tells you it leaked your data, list it here. For `days` after `since`, Sentinel
+# alerts (with a one-tap block) when any device opens a domain that names the service but is not
+# one of its official domains: the typical "refund for the incident" phishing. Nothing is blocked
+# automatically.
+services:
+  - name: "Example Parking"
+    since: 2026-12-14        # when the breach was disclosed
+    days: 180                # how long to watch (default 180)
+    official:                # the service's real domains (subdomains included)
+      - example-parking.com
+      - exampleclub.com
+    keywords:                # names a lookalike would use, matched as whole words in the hostname
+      - exampleparking
