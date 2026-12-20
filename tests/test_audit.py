@@ -207,3 +207,39 @@ async def test_resolver_ignores_stored_name_when_ip_changed_hands(temp_storage, 
     dev = await resolver.resolve("192.168.1.229", None)
     assert dev.name != "Work laptop"
     assert dev.mac == "02:00:00:00:00:02"
+
+
+@pytest.mark.asyncio
+async def test_threat_backtracking_skips_domains_with_a_decision(audit_engine, temp_storage):
+    from unittest.mock import AsyncMock, MagicMock
+
+    # A high-entropy name the user explicitly allowed (e.g. their own VPN's DNS name)
+    allowed = "host.tailq7x9k2z.example-vpn.net"
+    suspicious = "q7x9k2zv8w3m.example-dga.net"
+    temp_storage.record_decision("*.tailq7x9k2z.example-vpn.net", "GLOBAL", "ALLOW", notes="own VPN")
+
+    class _Ctx:
+        def __init__(self, resp):
+            self.resp = resp
+
+        async def __aenter__(self):
+            return self.resp
+
+        async def __aexit__(self, *a):
+            return False
+
+    def _get(url, **kwargs):
+        resp = MagicMock(status=200)
+        resp.json = AsyncMock(return_value={"data": [
+            {"reason": "NotFilteredNotFound", "client": "192.168.1.10", "question": {"name": allowed}},
+            {"reason": "NotFilteredNotFound", "client": "192.168.1.10", "question": {"name": suspicious}},
+        ]})
+        return _Ctx(resp)
+
+    session = MagicMock()
+    session.get.side_effect = _get
+    with patch.object(audit_engine.heuristics, "evaluate_entropy", return_value=(True, 3.9, "")):
+        res = await audit_engine.audit_threat_backtracking(session)
+    flagged = {q["domain"] for q in res["flagged_queries"]}
+    assert allowed not in flagged
+    assert suspicious in flagged

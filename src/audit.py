@@ -407,6 +407,10 @@ class NetworkAuditEngine:
                             client_ip = entry.get("client", "")
                             if not domain:
                                 continue
+                            # Same rule as live ingestion: a domain the user already allowed or
+                            # blocked is handled, not a threat to report again
+                            if self.storage.match_decision(domain, client_ip):
+                                continue
 
                             # 1. Crypto & Financial drainer check
                             crypto = evaluate_crypto_financial_threat(domain)
